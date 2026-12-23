@@ -189,6 +189,35 @@ struct PDFViewerView: NSViewRepresentable {
         private var gradeInputBuffer = ""
         private var gradeInputItemID: UUID? = nil
         private var gradeInputStudentID: UUID? = nil
+        private var gradeInputLastKey: Date = .distantPast
+        /// A pause longer than this starts a new score instead of appending digits
+        private static let gradeInputPause: TimeInterval = 0.75
+
+        // Re-style the open PDF when Settings → Annotations → Font size changes
+        private var fontSizeObserver: NSObjectProtocol?
+        private var appliedFontSize = AnnotationStyle.fontSize
+
+        override init() {
+            super.init()
+            fontSizeObserver = NotificationCenter.default.addObserver(
+                forName: UserDefaults.didChangeNotification, object: nil, queue: .main
+            ) { [weak self] _ in
+                MainActor.assumeIsolated { self?.fontSizeSettingChanged() }
+            }
+        }
+
+        deinit {
+            if let fontSizeObserver { NotificationCenter.default.removeObserver(fontSizeObserver) }
+        }
+
+        private func fontSizeSettingChanged() {
+            let size = AnnotationStyle.fontSize
+            guard size != appliedFontSize else { return }
+            appliedFontSize = size
+            guard pdfView?.document != nil else { return }
+            refreshAnnotationColors()
+            savePDF()
+        }
 
         func pdfView(_ view: AnnotatingPDFView, didClickAt point: CGPoint, on page: PDFPage, tool: AnnotationTool) {
             switch tool {
@@ -285,16 +314,11 @@ struct PDFViewerView: NSViewRepresentable {
         private func showTextAnnotation(page: PDFPage, at point: CGPoint) {
             pdfView?.showInlineComment(at: point, on: page) { [weak self] text in
                 guard let self else { return }
-                let font = NSFont(name: "Helvetica", size: 10) ?? NSFont.systemFont(ofSize: 10)
                 let rotated = page.rotation % 360 == 90 || page.rotation % 360 == 270
-                let measured = (text as NSString).boundingRect(
-                    with: CGSize(width: 192, height: CGFloat.greatestFiniteMagnitude),
-                    options: [.usesLineFragmentOrigin, .usesFontLeading],
-                    attributes: [.font: font]
-                )
-                let textExtent = max(30, ceil(measured.height) + 12)
+                let textExtent = max(AnnotationStyle.minCommentHeight,
+                                     AnnotationStyle.boxHeight(for: text, width: 200, font: Coordinator.textFont))
                 let (w, h): (CGFloat, CGFloat) = rotated ? (textExtent, 200) : (200, textExtent)
-                let bounds = CGRect(x: point.x, y: point.y - h / 2, width: w, height: h)
+                let bounds = page.clampToPage(CGRect(x: point.x, y: point.y - h / 2, width: w, height: h))
                 let annotation = PDFAnnotation(bounds: bounds, forType: .freeText, withProperties: nil)
                 annotation.contents = text
                 annotation.color = Coordinator.commentColor
@@ -376,7 +400,7 @@ struct PDFViewerView: NSViewRepresentable {
         static let gradeColor       = NSColor(red: 1.0, green: 251/255, blue: 179/255, alpha: 0.5)
         static let gradeFontColor   = NSColor(red: 0, green: 0.40, blue: 0.12, alpha: 1)  // dark green
         static let summaryColor     = NSColor(red: 1.0, green: 251/255, blue: 179/255, alpha: 1.0)
-        static let textFont         = NSFont(name: "Helvetica", size: 10) ?? NSFont.systemFont(ofSize: 10)
+        static var textFont: NSFont { AnnotationStyle.font }
         static let emojiFont        = NSFont(name: "Helvetica", size: 12) ?? NSFont.systemFont(ofSize: 12)
 
         static func noBorder() -> PDFBorder {
@@ -415,8 +439,43 @@ struct PDFViewerView: NSViewRepresentable {
                         ann.fontColor = Coordinator.commentFontColor
                     }
                     ann.border = Coordinator.noBorder()
+                    fitToFontSize(ann, on: page)
                 }
             }
+        }
+
+        /// Sizes a FreeText box for the current annotation font size (macOS 27 drops the saved
+        /// size on load, so the setting decides) and pulls boxes saved partly off the page back on,
+        /// so their handles can be reached.
+        private func fitToFontSize(_ ann: PDFAnnotation, on page: PDFPage) {
+            let name = ann.userName ?? ""
+            guard name != "grader.emoji" else { return }
+            let b = ann.bounds.standardized
+            var fitted = b
+            if name.hasPrefix(AnnotatingPDFView.summaryTag) {
+                // Generated: always fit the text, anchored at the top-right corner
+                let size = summarySize(for: ann.contents ?? "")
+                fitted = CGRect(x: b.maxX - size.width, y: b.maxY - size.height, width: size.width, height: size.height)
+            } else if name.hasPrefix("grader.grade.") {
+                let rotated = page.rotation % 360 == 90 || page.rotation % 360 == 270
+                let size = AnnotationStyle.gradeStampSize(rotated: rotated)
+                fitted = CGRect(x: b.minX, y: b.midY - size.height / 2, width: size.width, height: size.height)
+            } else if !name.hasPrefix("grader."), page.rotation % 180 == 0 {
+                // Comment: grow to fit its text, but never shrink a box the grader sized by hand
+                let needed = max(AnnotationStyle.minCommentHeight,
+                                 AnnotationStyle.boxHeight(for: ann.contents ?? "", width: b.width,
+                                                           font: Coordinator.textFont))
+                if needed > b.height + 0.5 {
+                    fitted = CGRect(x: b.minX, y: b.midY - needed / 2, width: b.width, height: needed)
+                }
+            }
+            fitted = page.clampToPage(fitted)
+            guard abs(fitted.minX - b.minX) > 0.5 || abs(fitted.minY - b.minY) > 0.5 ||
+                  abs(fitted.width - b.width) > 0.5 || abs(fitted.height - b.height) > 0.5 else { return }
+            // Remove and re-add so PDFKit redraws at the new size instead of leaving a ghost
+            page.removeAnnotation(ann)
+            ann.bounds = fitted
+            page.addAnnotation(ann)
         }
 
         // TODO: moving a quiz grade stamp with the pointer tool doesn't update the stored
@@ -494,7 +553,8 @@ struct PDFViewerView: NSViewRepresentable {
             // On 90°/270° rotated pages the PDF axes are swapped, so swap w/h so the
             // stamp appears wide and short rather than skinny and tall
             let rotated = page.rotation % 360 == 90 || page.rotation % 360 == 270
-            let (w, h): (CGFloat, CGFloat) = rotated ? (36, 60) : (60, 36)
+            let stampSize = AnnotationStyle.gradeStampSize(rotated: rotated)
+            let (w, h) = (stampSize.width, stampSize.height)
             let bounds = CGRect(x: point.x, y: point.y - h / 2, width: w, height: h)
             let ann = makeGradeAnnotation(text: text, bounds: bounds, tag: tag)
             page.addAnnotation(ann)
@@ -537,7 +597,8 @@ struct PDFViewerView: NSViewRepresentable {
                 let earnedText = score?.points.map { fmtPts($0) } ?? "—"
                 let text = "\(item.name)\n\(earnedText) / \(fmtPts(item.maxPoints))"
                 let rotated = page.rotation % 360 == 90 || page.rotation % 360 == 270
-                let (w, h): (CGFloat, CGFloat) = rotated ? (36, 60) : (60, 36)
+                let stampSize = AnnotationStyle.gradeStampSize(rotated: rotated)
+                let (w, h) = (stampSize.width, stampSize.height)
                 let bounds = CGRect(x: CGFloat(x), y: CGFloat(y) - h / 2, width: w, height: h)
                 page.addAnnotation(makeGradeAnnotation(text: text, bounds: bounds, tag: tag))
                 didPlace = true
@@ -572,25 +633,41 @@ struct PDFViewerView: NSViewRepresentable {
             // Match either the opaque ("grader.summary") or toggled-translucent
             // ("grader.summary.translucent") summary so we update in place, never duplicate,
             // and preserve the user's chosen transparency.
+            let size = summarySize(for: newText)
             if let existing = page1.annotations.first(where: { $0.userName?.hasPrefix(summaryTag) == true }) {
-                if existing.contents == newText { return false }
+                // Keep the top-right corner where it is and fit the box to the text
+                let old = existing.bounds.standardized
+                let fitted = page1.clampToPage(CGRect(x: old.maxX - size.width, y: old.maxY - size.height,
+                                                      width: size.width, height: size.height))
+                let resized = abs(fitted.height - old.height) > 0.5 || abs(fitted.width - old.width) > 0.5
+                if existing.contents == newText && !resized { return false }
                 existing.contents = newText
+                if resized {
+                    // Remove and re-add so PDFKit redraws at the new size instead of leaving a ghost
+                    page1.removeAnnotation(existing)
+                    existing.bounds = fitted
+                    page1.addAnnotation(existing)
+                }
                 return true
             }
 
-            let lineCount = CGFloat(lines.count)
-            let h = lineCount * 10 * 1.5 + 8
-            let w: CGFloat = 160
             let pageRect = page1.bounds(for: .mediaBox)
-            let bounds = CGRect(x: pageRect.width - w - 10, y: pageRect.height - h - 10, width: w, height: h)
+            let bounds = CGRect(x: pageRect.width - size.width - 10, y: pageRect.height - size.height - 10,
+                                width: size.width, height: size.height)
             page1.addAnnotation(makeGradeAnnotation(text: newText, bounds: bounds, tag: summaryTag, alpha: 1.0))
             return true
+        }
+
+        /// Box size that fits the summary text at the annotation font size
+        private func summarySize(for text: String) -> CGSize {
+            let width = max(160, 16 * AnnotationStyle.fontSize)
+            return CGSize(width: width, height: AnnotationStyle.boxHeight(for: text, width: width, font: Coordinator.textFont))
         }
 
         private func makeGradeAnnotation(text: String, bounds: CGRect, tag: String, alpha: CGFloat = 0.5) -> PDFAnnotation {
             let ann = PDFAnnotation(bounds: bounds, forType: .freeText, withProperties: nil)
             ann.contents = text
-            ann.font = NSFont(name: "Helvetica", size: 10) ?? NSFont.systemFont(ofSize: 10)
+            ann.font = Coordinator.textFont
             ann.fontColor = NSColor(red: 0, green: 0.40, blue: 0.12, alpha: 1)  // dark green
             ann.color = NSColor(red: 1.0, green: 251/255, blue: 179/255, alpha: alpha)
             ann.userName = tag
@@ -609,11 +686,21 @@ struct PDFViewerView: NSViewRepresentable {
             let isDigit = raw.count == 1 && raw.unicodeScalars.allSatisfy { CharacterSet.decimalDigits.contains($0) }
             let isDot   = raw == "."
             let isBack  = event.keyCode == 51  // ⌫
-            guard isDigit || isDot || isBack else { return false }
+            let isEsc   = event.keyCode == 53  // Escape → clear the targeted score
+            guard isDigit || isDot || isBack || isEsc else { return false }
             guard let item = targetedRubricItem, let student = student else { return false }
 
-            // Reset buffer when problem or student changes
-            if item.id != gradeInputItemID || student.id != gradeInputStudentID {
+            if isEsc {
+                gradeInputBuffer = ""
+                student.scores.first(where: { $0.rubricItemID == item.id })?.points = nil
+                return true
+            }
+
+            // Start a new score when the problem or student changes, or after a pause
+            let now = Date()
+            let paused = now.timeIntervalSince(gradeInputLastKey) > Coordinator.gradeInputPause
+            gradeInputLastKey = now
+            if item.id != gradeInputItemID || student.id != gradeInputStudentID || (paused && !isBack) {
                 gradeInputBuffer = ""
                 gradeInputItemID    = item.id
                 gradeInputStudentID = student.id
@@ -621,7 +708,10 @@ struct PDFViewerView: NSViewRepresentable {
 
             if isDigit || isDot {
                 if isDot && gradeInputBuffer.contains(".") { return true }  // one dot only
-                gradeInputBuffer += raw
+                let appended = gradeInputBuffer + raw
+                let appendedValue = Double(appended.hasSuffix(".") ? String(appended.dropLast()) : appended) ?? 0
+                // A digit that would push past the max starts a new score ("5" then "4" on a 10-pt problem → 4)
+                gradeInputBuffer = appendedValue > item.maxPoints ? (isDot ? "0." : raw) : appended
             } else {
                 if gradeInputBuffer.isEmpty { return false }  // let annotation-delete handle ⌫
                 gradeInputBuffer.removeLast()
@@ -803,6 +893,59 @@ private final class InlineTextView: NSTextView {
 
 // MARK: - Custom PDFView
 
+/// Text size and FreeText box sizing shared by comments, grade stamps, and the grade summary.
+enum AnnotationStyle {
+    static let fontSizeKey = "annotationFontSize"
+    static let defaultFontSize: CGFloat = 10
+
+    /// Settings → Annotations → Font size (points)
+    static var fontSize: CGFloat {
+        let v = UserDefaults.standard.double(forKey: fontSizeKey)
+        return v > 0 ? min(max(CGFloat(v), 6), 24) : defaultFontSize
+    }
+
+    static var font: NSFont { NSFont(name: "Helvetica", size: fontSize) ?? .systemFont(ofSize: fontSize) }
+
+    /// Height of a FreeText box that fits `text` wrapped to `width`. Matches PDFKit's own
+    /// layout: 2pt inset and baselines `pointSize + 1` apart (AppKit's measured line height is
+    /// taller, which left blank space at the bottom of long boxes).
+    static func boxHeight(for text: String, width: CGFloat, font: NSFont) -> CGFloat {
+        let measured = (text as NSString).boundingRect(
+            with: CGSize(width: max(width - 6, 10), height: 100_000),
+            options: [.usesLineFragmentOrigin, .usesFontLeading],
+            attributes: [.font: font]
+        )
+        let lines = max(1, (measured.height / NSLayoutManager().defaultLineHeight(for: font)).rounded())
+        return ceil(lines * (font.pointSize + 1) + 6)
+    }
+
+    /// Grade stamp ("P1D" over "5 / 10"): 60×36 at 10pt, scaled with the font
+    static func gradeStampSize(rotated: Bool) -> CGSize {
+        let w = 6 * fontSize, h = 3.6 * fontSize
+        return rotated ? CGSize(width: h, height: w) : CGSize(width: w, height: h)
+    }
+
+    /// Minimum comment height (30pt at 10pt)
+    static var minCommentHeight: CGFloat { 3 * fontSize }
+}
+
+extension PDFPage {
+    /// Shifts `rect` so it lies inside the page's visible (crop) box; a rect larger than the
+    /// page is pinned to the left/bottom edge. Keeps comments and their handles on the page.
+    func clampToPage(_ rect: CGRect) -> CGRect {
+        let box = bounds(for: .cropBox)
+        var r = rect.standardized
+        r.origin.x = r.width  >= box.width  ? box.minX : min(max(r.minX, box.minX), box.maxX - r.width)
+        r.origin.y = r.height >= box.height ? box.minY : min(max(r.minY, box.minY), box.maxY - r.height)
+        return r
+    }
+
+    func clampPointToPage(_ p: CGPoint) -> CGPoint {
+        let box = bounds(for: .cropBox)
+        return CGPoint(x: min(max(p.x, box.minX), box.maxX), y: min(max(p.y, box.minY), box.maxY))
+    }
+}
+
 final class AnnotatingPDFView: PDFView {
     // os.Logger rather than NSLog so this stays readable in Release builds: NSLog only
     // reaches stderr, which is /dev/null for a normally launched app.
@@ -967,16 +1110,12 @@ final class AnnotatingPDFView: PDFView {
         showInlineComment(at: pagePoint, on: page, initialText: annotation.contents ?? "", size: originalBounds.size,
         onCommit: { [weak self] text in
             guard let self else { return }
-            let font = NSFont(name: "Helvetica", size: 10) ?? NSFont.systemFont(ofSize: 10)
-            let measured = (text as NSString).boundingRect(
-                with: CGSize(width: originalBounds.width - 8, height: .greatestFiniteMagnitude),
-                options: [.usesLineFragmentOrigin, .usesFontLeading],
-                attributes: [.font: font]
-            )
-            let height = max(30, ceil(measured.height) + 12)
+            let height = max(AnnotationStyle.minCommentHeight,
+                             AnnotationStyle.boxHeight(for: text, width: originalBounds.width,
+                                                       font: AnnotationStyle.font))
             annotation.contents = text
-            annotation.bounds = CGRect(x: originalBounds.minX, y: originalBounds.midY - height / 2,
-                                       width: originalBounds.width, height: height)
+            annotation.bounds = page.clampToPage(CGRect(x: originalBounds.minX, y: originalBounds.midY - height / 2,
+                                                        width: originalBounds.width, height: height))
             annotation.shouldDisplay = true
             self.editingAnnotation = nil
             self.annotationDelegate?.pdfViewDidModify(self)
@@ -1256,13 +1395,13 @@ final class AnnotatingPDFView: PDFView {
         // Comment resize drag — span a rect between the fixed anchor corner and the cursor
         if let ann = resizingAnnotation, let page = commentSelectionPage {
             let viewPoint = convert(event.locationInWindow, from: nil)
-            var p = convert(viewPoint, to: page)
+            var p = page.clampPointToPage(convert(viewPoint, to: page))
             let a = resizeAnchorPagePoint
             let minW: CGFloat = 40, minH: CGFloat = 16  // ~1.2em at the 10pt comment font
             if abs(p.x - a.x) < minW { p.x = a.x + (p.x >= a.x ? minW : -minW) }
             if abs(p.y - a.y) < minH { p.y = a.y + (p.y >= a.y ? minH : -minH) }
-            ann.bounds = CGRect(x: min(a.x, p.x), y: min(a.y, p.y),
-                                width: abs(p.x - a.x), height: abs(p.y - a.y))
+            ann.bounds = page.clampToPage(CGRect(x: min(a.x, p.x), y: min(a.y, p.y),
+                                                 width: abs(p.x - a.x), height: abs(p.y - a.y)))
             positionCommentHandles()
             return
         }
@@ -1310,10 +1449,10 @@ final class AnnotatingPDFView: PDFView {
         let pagePoint = convert(viewPoint, to: page)
         let dx = pagePoint.x - startPt.x
         let dy = pagePoint.y - startPt.y
-        ann.bounds = CGRect(
+        ann.bounds = page.clampToPage(CGRect(
             origin: CGPoint(x: origOrigin.x + dx, y: origOrigin.y + dy),
             size: ann.bounds.size
-        )
+        ))
         if ann === commentSelection { positionCommentHandles() }
     }
 
@@ -1446,10 +1585,14 @@ final class AnnotatingPDFView: PDFView {
             return
         }
 
-        // Escape clears a comment selection (and its handles)
-        if event.keyCode == 53, commentSelection != nil {
-            selectAnnotation(nil)
-            return
+        // Escape clears an annotation selection first; with nothing selected it clears
+        // the targeted problem's score
+        if event.keyCode == 53 {
+            if commentSelection != nil || selectedAnnotation != nil {
+                selectAnnotation(nil)
+                return
+            }
+            if annotationDelegate?.handleGradeKey(event) == true { return }
         }
 
         // ⌫ / Forward-delete removes the currently selected annotation

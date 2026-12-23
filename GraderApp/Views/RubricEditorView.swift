@@ -42,6 +42,20 @@ struct RubricEditorView: View {
 
             Divider()
 
+            HStack {
+                Text("Problem")
+                Spacer()
+                Text("Pts").frame(width: 50, alignment: .trailing)
+                Text("Score buttons").frame(width: 140, alignment: .leading)
+                    .padding(.leading, RubricRowEditor.buttonsGap)
+                Color.clear.frame(width: 16, height: 1)
+            }
+            .font(.caption)
+            .foregroundStyle(.secondary)
+            .padding(.leading, 24)
+            .padding(.trailing, 7)
+            .padding(.vertical, 4)
+
             List {
                 ForEach(sorted) { item in
                     RubricRowEditor(item: item) {
@@ -95,7 +109,7 @@ struct RubricEditorView: View {
             }
             .padding()
         }
-        .frame(width: 480, height: 520)
+        .frame(width: 530, height: 540)
         .onAppear { newName = nextProblemName; nameFieldFocused = true }
     }
 
@@ -112,6 +126,8 @@ struct RubricEditorView: View {
 struct RubricRowEditor: View {
     @Bindable var item: RubricItem
     let onDelete: () -> Void
+    /// Extra space between the Pts and Score buttons columns (header uses it too)
+    static let buttonsGap: CGFloat = 16
 
     var body: some View {
         HStack {
@@ -122,11 +138,19 @@ struct RubricRowEditor: View {
             TextField("Pts", value: $item.maxPoints, format: .number)
                 .multilineTextAlignment(.trailing)
                 .frame(width: 50)
+            TextField(item.defaultQuickScores.map(fmt).joined(separator: ", "), text: $item.quickScoresText)
+                .frame(width: 140)
+                .padding(.leading, RubricRowEditor.buttonsGap)
+                .help("Score buttons: comma-separated points (empty = defaults)")
             Button(action: onDelete) {
                 Image(systemName: "trash")
                     .foregroundStyle(.red)
             }
             .buttonStyle(.borderless)
         }
+    }
+
+    private func fmt(_ v: Double) -> String {
+        v.truncatingRemainder(dividingBy: 1) == 0 ? String(Int(v)) : String(format: "%g", v)
     }
 }

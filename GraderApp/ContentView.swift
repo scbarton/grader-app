@@ -32,7 +32,7 @@ struct ContentView: View {
                     PDFViewerView(student: student, assignment: assignment, bundleURL: bundleURL, tool: $annotationTool, targetedRubricItem: targetedRubricItem)
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
                     if showScorePanel {
-                        let panelWidth: CGFloat = showScoreButtons ? 280 : 180
+                        let panelWidth: CGFloat = showScoreButtons ? 280 : 200
                         Divider()
                         ScorePanelView(student: student, assignment: assignment, targetedRubricItem: $targetedRubricItem)
                             .frame(minWidth: panelWidth, maxWidth: panelWidth, maxHeight: .infinity)

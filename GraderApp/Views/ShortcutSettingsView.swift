@@ -106,3 +106,36 @@ struct ShortcutSettingsView: View {
         monitor = nil
     }
 }
+
+/// Settings → Annotations: text size for comments, grade stamps, and the grade summary.
+struct AnnotationSettingsView: View {
+    @AppStorage(AnnotationStyle.fontSizeKey) private var fontSize: Double = Double(AnnotationStyle.defaultFontSize)
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack {
+                Text("Font size")
+                Spacer()
+                Stepper(value: $fontSize, in: 6...24, step: 1) {
+                    Text("\(Int(fontSize)) pt").monospacedDigit()
+                }
+            }
+            Text("Applies to comments, grade stamps, and the grade summary, including ones already placed (they are resized to fit when a PDF opens).")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+            Text("Sample: P1D 5 / 10")
+                .font(.custom("Helvetica", size: fontSize))
+                .foregroundStyle(Color(red: 0, green: 0.40, blue: 0.12))
+                .padding(6)
+                .background(Color(red: 1.0, green: 251/255, blue: 179/255).opacity(0.5))
+            HStack {
+                Spacer()
+                Button("Restore Default") { fontSize = Double(AnnotationStyle.defaultFontSize) }
+                    .disabled(fontSize == Double(AnnotationStyle.defaultFontSize))
+            }
+        }
+        .padding(20)
+        .frame(width: 360)
+    }
+}

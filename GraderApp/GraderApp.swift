@@ -75,7 +75,12 @@ struct GraderApp: App {
         }
 
         Settings {
-            ShortcutSettingsView()
+            TabView {
+                AnnotationSettingsView()
+                    .tabItem { Label("Annotations", systemImage: "textformat.size") }
+                ShortcutSettingsView()
+                    .tabItem { Label("Shortcuts", systemImage: "keyboard") }
+            }
         }
     }
 }

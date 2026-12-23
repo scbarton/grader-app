@@ -45,9 +45,29 @@ enum AssignmentCategory: String {
     var stampPageIndex: Int? = nil
     var stampX: Double? = nil
     var stampY: Double? = nil
+    // Comma-separated score-button values; empty = defaults derived from maxPoints
+    var quickScoresText: String = ""
 
     init(name: String, maxPoints: Double, order: Int) {
         self.name = name; self.maxPoints = maxPoints; self.order = order
+    }
+
+    var defaultQuickScores: [Double] {
+        if maxPoints <= 5 { return stride(from: 0, through: maxPoints, by: 1).map { $0 } }
+        return [0, 0.5, 0.75, 0.9, 1].map { $0 * maxPoints }
+    }
+
+    var quickScores: [Double] {
+        let custom = RubricItem.parseQuickScores(quickScoresText, max: maxPoints)
+        return custom.isEmpty ? defaultQuickScores : custom
+    }
+
+    /// Parses "0, 2.5 5" into sorted, de-duplicated values clamped to 0...max.
+    static func parseQuickScores(_ text: String, max: Double) -> [Double] {
+        let values = text.split(whereSeparator: { $0 == "," || $0.isWhitespace })
+            .compactMap { Double($0) }
+            .map { Swift.min(Swift.max(0, $0), max) }
+        return Array(Set(values)).sorted()
     }
 }
 
