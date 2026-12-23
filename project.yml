@@ -31,6 +31,22 @@ targets:
         ENABLE_HARDENED_RUNTIME: YES
         DEVELOPMENT_TEAM: ""
         SWIFT_EMIT_LOC_STRINGS: YES
+    preBuildScripts:
+      # Bumps CFBundleVersion in Resources/Info.plist on every build, so each build is
+      # distinguishable (About Grader shows "Version 0.6 (N)"). The bumped plist is committed.
+      - name: Increment Build Number
+        script: |
+          set -e
+          plist="$SRCROOT/GraderApp/Resources/Info.plist"
+          build=$(/usr/libexec/PlistBuddy -c "Print :CFBundleVersion" "$plist")
+          /usr/libexec/PlistBuddy -c "Set :CFBundleVersion $((build + 1))" "$plist"
+          echo "CFBundleVersion: $build -> $((build + 1))"
+        outputFiles:
+          - $(SRCROOT)/GraderApp/Resources/Info.plist
+        basedOnDependencyAnalysis: false
+    postBuildScripts:
+      - name: Touch App Bundle
+        script: touch "$BUILT_PRODUCTS_DIR/$WRAPPER_NAME"
     dependencies:
       - framework: PDFKit.framework
         embed: false

@@ -146,6 +146,7 @@
 			isa = PBXNativeTarget;
 			buildConfigurationList = 5F246D80BD66D4C4278D0E3C /* Build configuration list for PBXNativeTarget "GraderApp" */;
 			buildPhases = (
+				BB22CC33DD44EE55FF66AA11 /* Increment Build Number */,
 				B1C2D3E4F5A6B7C8D9E0F1A2 /* Resources */,
 				412E829451121242804AADCB /* Sources */,
 				72B4A7AFE6234165C28B653D /* Frameworks */,
@@ -233,6 +234,26 @@
 /* End PBXSourcesBuildPhase section */
 
 /* Begin PBXShellScriptBuildPhase section */
+		BB22CC33DD44EE55FF66AA11 /* Increment Build Number */ = {
+			isa = PBXShellScriptBuildPhase;
+			alwaysOutOfDate = 1;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			inputFileListPaths = (
+			);
+			inputPaths = (
+			);
+			name = "Increment Build Number";
+			outputFileListPaths = (
+			);
+			outputPaths = (
+				"$(SRCROOT)/GraderApp/Resources/Info.plist",
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+			shellPath = /bin/sh;
+			shellScript = "set -e\nplist=\"$SRCROOT/GraderApp/Resources/Info.plist\"\nbuild=$(/usr/libexec/PlistBuddy -c \"Print :CFBundleVersion\" \"$plist\")\n/usr/libexec/PlistBuddy -c \"Set :CFBundleVersion $((build + 1))\" \"$plist\"\necho \"CFBundleVersion: $build -> $((build + 1))\"\n";
+		};
 		AA11BB22CC33DD44EE55FF66 /* Touch App Bundle */ = {
 			isa = PBXShellScriptBuildPhase;
 			buildActionMask = 2147483647;
