@@ -33,7 +33,7 @@ targets:
         SWIFT_EMIT_LOC_STRINGS: YES
     preBuildScripts:
       # Bumps CFBundleVersion in Resources/Info.plist on every build, so each build is
-      # distinguishable (About Grader shows "Version 0.6 (N)"). The bumped plist is committed.
+      # distinguishable (About Grader shows "Version 0.7 (N)"). The bumped plist is committed.
       - name: Increment Build Number
         script: |
           set -e

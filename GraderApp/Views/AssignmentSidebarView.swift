@@ -9,13 +9,42 @@ private struct ImportRequest: Identifiable {
     let urls: [URL]
 }
 
+/// A deletion waiting for the user to confirm it.
+private enum PendingDeletion {
+    case assignment(Assignment)
+    case student(Student, from: Assignment)
+
+    var title: String {
+        switch self {
+        case .assignment(let a):        "Delete \u{201C}\(a.name)\u{201D}?"
+        case .student(let s, let a):    "Remove \(s.name) from \(a.name)?"
+        }
+    }
+
+    var message: String {
+        switch self {
+        case .assignment(let a):
+            let n = a.students.count
+            return "This deletes the rubric and the scores of \(n) student\(n == 1 ? "" : "s"). It can't be undone. The PDFs stay in the course folder."
+        case .student:
+            return "This deletes the student's scores for this assignment. It can't be undone. The PDF stays in the course folder."
+        }
+    }
+
+    var buttonTitle: String {
+        switch self {
+        case .assignment: "Delete Assignment"
+        case .student:    "Remove Student"
+        }
+    }
+}
+
 struct AssignmentSidebarView: View {
     @Environment(\.modelContext) private var context
     @Query(sort: \Assignment.name) private var assignments: [Assignment]
     @Query(sort: \RosterEntry.lastName) private var roster: [RosterEntry]
 
     let bundleURL: URL
-    let courseManager: CourseManager
     @Binding var selectedAssignment: Assignment?
     @Binding var selectedStudent: Student?
 
@@ -28,6 +57,7 @@ struct AssignmentSidebarView: View {
     @State private var importRequest: ImportRequest?
     @State private var rubricAssignment: Assignment?
     @State private var d2lExportAssignment: Assignment?
+    @State private var pendingDeletion: PendingDeletion?
 
     // Plain String sort puts "Hw10"/"Hw11" before "Hw2"; natural sort orders them numerically.
     private var sortedAssignments: [Assignment] {
@@ -44,7 +74,7 @@ struct AssignmentSidebarView: View {
                         get: { expandedIDs.contains(assignment.id) },
                         set: { if $0 { expandedIDs.insert(assignment.id) } else { expandedIDs.remove(assignment.id) } }
                     ),
-                    onRemoveStudent: { removeStudent($0, from: assignment) },
+                    onRemoveStudent: { pendingDeletion = .student($0, from: assignment) },
                     onEditRubric:   { rubricAssignment = assignment },
                     onImport:       { importRequest = ImportRequest(assignment: assignment, urls: []) },
                     onDropFiles:    { urls in importRequest = ImportRequest(assignment: assignment, urls: urls) },
@@ -57,7 +87,7 @@ struct AssignmentSidebarView: View {
                             CSVExporter.exportD2L(assignment: assignment, roster: roster, columnHeader: assignment.d2lColumnHeader)
                         }
                     },
-                    onDelete:       { deleteAssignment(assignment) }
+                    onDelete:       { pendingDeletion = .assignment(assignment) }
                 )
             }
         }
@@ -89,6 +119,17 @@ struct AssignmentSidebarView: View {
             if let student {
                 selectedAssignment = assignments.first { $0.students.contains(student) }
             }
+        }
+        .confirmationDialog(
+            pendingDeletion?.title ?? "",
+            isPresented: Binding(get: { pendingDeletion != nil }, set: { if !$0 { pendingDeletion = nil } }),
+            titleVisibility: .visible,
+            presenting: pendingDeletion
+        ) { deletion in
+            Button(deletion.buttonTitle, role: .destructive) { perform(deletion) }
+            Button("Cancel", role: .cancel) {}
+        } message: { deletion in
+            Text(deletion.message)
         }
         .sheet(isPresented: $showingNewAssignment) {
             NewAssignmentSheet(isPresented: $showingNewAssignment)
@@ -125,6 +166,14 @@ struct AssignmentSidebarView: View {
         }
     }
 
+    private func perform(_ deletion: PendingDeletion) {
+        switch deletion {
+        case .assignment(let a):     deleteAssignment(a)
+        case .student(let s, let a): removeStudent(s, from: a)
+        }
+        try? context.save()
+    }
+
     private func removeStudent(_ student: Student, from assignment: Assignment) {
         assignment.students.removeAll { $0.id == student.id }
         context.delete(student)
@@ -155,14 +204,10 @@ private struct AssignmentSection: View {
 
     @State private var isDropTargeted = false
 
-    private var sortedStudents: [Student] {
-        assignment.students.sorted { $0.name < $1.name }
-    }
-
     var body: some View {
         DisclosureGroup(isExpanded: $isExpanded) {
-            ForEach(sortedStudents) { student in
-                StudentRow(student: student, rubricItems: assignment.rubricItems)
+            ForEach(assignment.sortedStudents) { student in
+                StudentRow(student: student, assignment: assignment)
                     .tag(student)
                     .contextMenu {
                         Button("Reveal in Finder") {
@@ -173,7 +218,7 @@ private struct AssignmentSection: View {
                         }
                         .disabled(student.pdfRelativePath.isEmpty)
                         Button("Export PDF…") {
-                            PDFExporter.exportSingle(student: student, assignment: assignment, bundleURL: bundleURL)
+                            PDFExporter.exportSingle(student: student, bundleURL: bundleURL)
                         }
                         Divider()
                         Button("Remove Student", role: .destructive) {
@@ -207,19 +252,9 @@ private struct AssignmentSection: View {
                 .onTapGesture {}
             }
             .onDrop(of: [.fileURL], isTargeted: $isDropTargeted) { providers in
-                var urls: [URL] = []
-                let group = DispatchGroup()
-                for provider in providers {
-                    group.enter()
-                    provider.loadItem(forTypeIdentifier: "public.file-url", options: nil) { item, _ in
-                        defer { group.leave() }
-                        guard let data = item as? Data,
-                              let url = URL(dataRepresentation: data, relativeTo: nil),
-                              url.pathExtension.lowercased() == "pdf" else { return }
-                        urls.append(url)
-                    }
+                PDFDrop.loadPDFURLs(from: providers) { urls in
+                    if !urls.isEmpty { onDropFiles(urls) }
                 }
-                group.notify(queue: .main) { if !urls.isEmpty { onDropFiles(urls) } }
                 return true
             }
         }
@@ -248,10 +283,10 @@ private class MenuActionHolder: NSObject {
 
 struct StudentRow: View {
     let student: Student
-    let rubricItems: [RubricItem]
+    let assignment: Assignment
 
-    private var gradedCount: Int { student.scores.filter { $0.points != nil }.count }
-    private var totalItems: Int { rubricItems.count }
+    private var gradedCount: Int { assignment.gradedCount(for: student) }
+    private var totalItems: Int { assignment.rubricItems.count }
     private var isComplete: Bool { gradedCount == totalItems && totalItems > 0 }
 
     var body: some View {
@@ -259,8 +294,7 @@ struct StudentRow: View {
             VStack(alignment: .leading, spacing: 2) {
                 Text(student.name).font(.body)
                 if totalItems > 0 {
-                    let maxPts = rubricItems.reduce(0.0) { $0 + $1.maxPoints }
-                    Text("\(student.totalScore, specifier: "%.1f") / \(maxPts, specifier: "%.0f") pts")
+                    Text("\(assignment.total(for: student).pointsText) / \(assignment.maxPoints.pointsText) pts")
                         .font(.caption).foregroundStyle(.secondary)
                 }
             }

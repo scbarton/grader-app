@@ -120,15 +120,15 @@ struct AnnotationSettingsView: View {
                     Text("\(Int(fontSize)) pt").monospacedDigit()
                 }
             }
-            Text("Applies to comments, grade stamps, and the grade summary, including ones already placed (they are resized to fit when a PDF opens).")
+            Text("Applies to comments, grade stamps, and the grade summary, including ones already placed. The open PDF updates right away; others are resized to fit when they open.")
                 .font(.caption)
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
             Text("Sample: P1D 5 / 10")
                 .font(.custom("Helvetica", size: fontSize))
-                .foregroundStyle(Color(red: 0, green: 0.40, blue: 0.12))
+                .foregroundStyle(Color(platform: GraderPalette.gradeText))
                 .padding(6)
-                .background(Color(red: 1.0, green: 251/255, blue: 179/255).opacity(0.5))
+                .background(Color(platform: GraderPalette.gradeFill()))
             HStack {
                 Spacer()
                 Button("Restore Default") { fontSize = Double(AnnotationStyle.defaultFontSize) }

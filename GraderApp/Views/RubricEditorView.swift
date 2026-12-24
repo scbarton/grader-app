@@ -5,8 +5,10 @@ struct RubricEditorView: View {
     @Bindable var assignment: Assignment
     @Binding var isPresented: Bool
 
+    @Environment(\.modelContext) private var context
     @State private var newName = ""
     @State private var newMax = "10"
+    @State private var itemPendingDelete: RubricItem?
     @FocusState private var nameFieldFocused: Bool
 
     private var nextProblemName: String {
@@ -18,8 +20,10 @@ struct RubricEditorView: View {
         return "P\((nums.max() ?? 0) + 1)"
     }
 
-    private var sorted: [RubricItem] {
-        assignment.rubricItems.sorted(by: { $0.order < $1.order })
+    private var sorted: [RubricItem] { assignment.sortedRubricItems }
+
+    private func gradedCount(_ item: RubricItem) -> Int {
+        assignment.students.filter { $0.score(for: item)?.points != nil }.count
     }
 
     var body: some View {
@@ -59,7 +63,7 @@ struct RubricEditorView: View {
             List {
                 ForEach(sorted) { item in
                     RubricRowEditor(item: item) {
-                        assignment.rubricItems.removeAll { $0.id == item.id }
+                        if gradedCount(item) > 0 { itemPendingDelete = item } else { delete(item) }
                     }
                 }
                 .onMove { from, to in
@@ -104,19 +108,45 @@ struct RubricEditorView: View {
 
             HStack {
                 Spacer()
-                Button("Done") { isPresented = false }
-                    .buttonStyle(.borderedProminent)
+                Button("Done") {
+                    try? context.save()
+                    isPresented = false
+                }
+                .buttonStyle(.borderedProminent)
             }
             .padding()
         }
         .frame(width: 530, height: 540)
         .onAppear { newName = nextProblemName; nameFieldFocused = true }
+        .confirmationDialog(
+            "Delete \(itemPendingDelete?.name ?? "problem")?",
+            isPresented: Binding(get: { itemPendingDelete != nil }, set: { if !$0 { itemPendingDelete = nil } }),
+            titleVisibility: .visible,
+            presenting: itemPendingDelete
+        ) { item in
+            Button("Delete Problem", role: .destructive) { delete(item) }
+            Button("Cancel", role: .cancel) {}
+        } message: { item in
+            let n = gradedCount(item)
+            Text("\(n) student\(n == 1 ? " has a score" : "s have scores") for \(item.name). Deleting the problem deletes those scores. It can't be undone.")
+        }
+    }
+
+    /// Removes the problem and, through the cascade, every student's score for it.
+    private func delete(_ item: RubricItem) {
+        assignment.rubricItems.removeAll { $0.id == item.id }
+        context.delete(item)
+        try? context.save()
     }
 
     private func addItem() {
         guard !newName.isEmpty, let max = Double(newMax) else { return }
         let order = (assignment.rubricItems.map(\.order).max() ?? -1) + 1
-        assignment.rubricItems.append(RubricItem(name: newName, maxPoints: max, order: order))
+        let item = RubricItem(name: newName, maxPoints: max, order: order)
+        assignment.rubricItems.append(item)
+        // Every student gets an (ungraded) score right away, so keyboard grading works for the
+        // new problem even before the score panel has shown it.
+        for student in assignment.students { student.ensureScore(for: item) }
         newName = nextProblemName
         newMax = "10"
         nameFieldFocused = true
@@ -138,7 +168,7 @@ struct RubricRowEditor: View {
             TextField("Pts", value: $item.maxPoints, format: .number)
                 .multilineTextAlignment(.trailing)
                 .frame(width: 50)
-            TextField(item.defaultQuickScores.map(fmt).joined(separator: ", "), text: $item.quickScoresText)
+            TextField(item.defaultQuickScores.map(\.pointsText).joined(separator: ", "), text: $item.quickScoresText)
                 .frame(width: 140)
                 .padding(.leading, RubricRowEditor.buttonsGap)
                 .help("Score buttons: comma-separated points (empty = defaults)")
@@ -150,7 +180,4 @@ struct RubricRowEditor: View {
         }
     }
 
-    private func fmt(_ v: Double) -> String {
-        v.truncatingRemainder(dividingBy: 1) == 0 ? String(Int(v)) : String(format: "%g", v)
-    }
 }

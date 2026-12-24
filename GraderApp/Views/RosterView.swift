@@ -11,7 +11,6 @@ struct RosterView: View {
     @State private var lastName = ""
     @State private var email = ""
     @State private var editingEntry: RosterEntry?
-    @State private var showingCSVImport = false
     @State private var csvError: String?
     @State private var selection = Set<RosterEntry.ID>()
 
@@ -48,8 +47,16 @@ struct RosterView: View {
                 }
                 .frame(minHeight: 180)
                 .contextMenu(forSelectionType: RosterEntry.ID.self) { ids in
+                    if ids.count == 1, let entry = roster.first(where: { ids.contains($0.id) }) {
+                        Button("Edit") { beginEditing(entry) }
+                    }
                     Button("Delete", role: .destructive) {
                         deleteEntries(withIDs: ids)
+                    }
+                } primaryAction: { ids in
+                    // Double-click a row to edit it
+                    if ids.count == 1, let entry = roster.first(where: { ids.contains($0.id) }) {
+                        beginEditing(entry)
                     }
                 }
 
@@ -127,6 +134,13 @@ struct RosterView: View {
         clearForm()
     }
 
+    private func beginEditing(_ entry: RosterEntry) {
+        editingEntry = entry
+        firstName = entry.firstName
+        lastName = entry.lastName
+        email = entry.email
+    }
+
     private func clearForm() {
         firstName = ""; lastName = ""; email = ""; editingEntry = nil
     }
@@ -160,10 +174,10 @@ struct RosterView: View {
 
         do {
             let raw = try String(contentsOf: url, encoding: .utf8)
-            let lines = raw.components(separatedBy: .newlines).filter { !$0.trimmingCharacters(in: .whitespaces).isEmpty }
-            guard !lines.isEmpty else { csvError = "File is empty."; return }
+            let rows = CSVCodec.parse(raw)
+            guard !rows.isEmpty else { csvError = "File is empty."; return }
 
-            let header = parseCSVLine(lines[0]).map { $0.trimmingCharacters(in: .whitespaces).lowercased() }
+            let header = CSVCodec.normalizedHeader(rows[0])
             let isD2L       = header.contains("orgdefinedid")
             let isClasslist = !isD2L && header.contains("name") && header.contains("username") && header.contains("email") && !header.contains("first name")
 
@@ -176,19 +190,16 @@ struct RosterView: View {
                     csvError = "D2L export missing expected columns."; return
                 }
                 var added = 0, updated = 0
-                for line in lines.dropFirst() {
-                    let cols = parseCSVLine(line)
+                for cols in rows.dropFirst() {
                     let maxIdx = max(idIdx, userIdx, lastIdx, firstIdx, emailIdx)
                     guard cols.count > maxIdx else { continue }
-                    let rawId  = cols[idIdx].trimmingCharacters(in: .whitespaces)
-                    let rawU   = cols[userIdx].trimmingCharacters(in: .whitespaces)
                     let last   = cols[lastIdx].trimmingCharacters(in: .whitespaces)
                     let first  = cols[firstIdx].trimmingCharacters(in: .whitespaces)
                     let email  = cols[emailIdx].trimmingCharacters(in: .whitespaces)
                     guard !last.isEmpty, !first.isEmpty else { continue }
-                    let orgId  = rawId.hasPrefix("#") ? String(rawId.dropFirst()) : rawId
-                    let uname  = rawU.hasPrefix("#")  ? String(rawU.dropFirst())  : rawU
-                    if let existing = roster.first(where: { $0.email.lowercased() == email.lowercased() }) {
+                    let orgId  = D2L.stripHash(cols[idIdx])
+                    let uname  = D2L.stripHash(cols[userIdx])
+                    if let existing = RosterMatch.uniqueEntry(withEmail: email, in: roster) {
                         existing.orgDefinedId = orgId
                         existing.username     = uname
                         updated += 1
@@ -214,8 +225,7 @@ struct RosterView: View {
                 }
                 let roleIdx = header.firstIndex(of: "role")
                 var added = 0, updated = 0, skipped = 0
-                for line in lines.dropFirst() {
-                    let cols = parseCSVLine(line)
+                for cols in rows.dropFirst() {
                     let maxIdx = max(nameIdx, userIdx, emailIdx)
                     guard cols.count > maxIdx else { continue }
                     if let roleIdx, cols.count > roleIdx,
@@ -230,7 +240,8 @@ struct RosterView: View {
                     guard parts.count == 2 else { continue }
                     let last = parts[0], first = parts[1]
                     guard !first.isEmpty, !last.isEmpty else { continue }
-                    if let existing = roster.first(where: { $0.email.lowercased() == email.lowercased() || (!uname.isEmpty && $0.username == uname) }) {
+                    if let existing = RosterMatch.uniqueEntry(withEmail: email, in: roster)
+                        ?? roster.first(where: { !uname.isEmpty && $0.username == uname }) {
                         existing.firstName = first
                         existing.lastName  = last
                         existing.email     = email
@@ -253,8 +264,7 @@ struct RosterView: View {
                 alert.runModal()
             } else {
                 var added = 0
-                for line in lines {
-                    let cols = parseCSVLine(line)
+                for cols in rows {
                     guard cols.count >= 3 else { continue }
                     let first = cols[0].trimmingCharacters(in: .whitespaces)
                     let last  = cols[1].trimmingCharacters(in: .whitespaces)
@@ -269,18 +279,5 @@ struct RosterView: View {
         } catch {
             csvError = "Could not read file: \(error.localizedDescription)"
         }
-    }
-
-    private func parseCSVLine(_ line: String) -> [String] {
-        var cols: [String] = []
-        var current = ""
-        var inQuotes = false
-        for ch in line {
-            if ch == "\"" { inQuotes.toggle() }
-            else if ch == "," && !inQuotes { cols.append(current); current = "" }
-            else { current.append(ch) }
-        }
-        cols.append(current)
-        return cols
     }
 }

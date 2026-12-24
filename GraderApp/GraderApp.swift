@@ -4,8 +4,9 @@ import SwiftData
 @main
 struct GraderApp: App {
     @State private var courseManager = CourseManager()
-    @AppStorage("showScorePanel") private var showScorePanel: Bool = true
-    @AppStorage("showScoreButtons") private var showScoreButtons: Bool = true
+    @AppStorage(SettingsKey.showScorePanel) private var showScorePanel: Bool = true
+    @AppStorage(SettingsKey.showScoreButtons) private var showScoreButtons: Bool = true
+    @Environment(\.scenePhase) private var scenePhase
 
     var body: some Scene {
         WindowGroup {
@@ -15,6 +16,7 @@ struct GraderApp: App {
                    let bundleURL = courseManager.bundleURL {
                     ContentView(bundleURL: bundleURL, courseManager: courseManager)
                         .modelContainer(container)
+                        .id(courseManager.sessionID)
                 } else {
                     CoursePicker(courseManager: courseManager)
                 }
@@ -24,6 +26,12 @@ struct GraderApp: App {
                 guard url.pathExtension == "gradercourse" else { return }
                 do { try courseManager.open(url: url) }
                 catch { NSAlert(error: error).runModal() }
+            }
+            .onReceive(NotificationCenter.default.publisher(for: NSApplication.willTerminateNotification)) { _ in
+                courseManager.save()
+            }
+            .onChange(of: scenePhase) { _, phase in
+                if phase != .active { courseManager.save() }
             }
         }
         .commands {
@@ -53,10 +61,13 @@ struct GraderApp: App {
             }
             CommandGroup(after: .newItem) {
                 Divider()
-                Button("Export Scores as CSV…") {
-                    NotificationCenter.default.post(name: .exportCSV, object: nil)
+                Button("Export Graded PDFs…") {
+                    NotificationCenter.default.post(name: .exportGradedPDFs, object: nil)
                 }
                 .keyboardShortcut("e", modifiers: [.command, .shift])
+                Button("Export Grades as CSV…") {
+                    NotificationCenter.default.post(name: .exportGradesCSV, object: nil)
+                }
             }
             CommandGroup(replacing: .sidebar) {
                 Button("Left Sidebar") {
@@ -85,6 +96,27 @@ struct GraderApp: App {
     }
 }
 
+/// UserDefaults keys shared by more than one view.
+enum SettingsKey {
+    static let showScorePanel = "showScorePanel"
+    static let showScoreButtons = "showScoreButtons"
+}
+
+/// App-wide commands, posted by menus, toolbar buttons and key handlers.
 extension Notification.Name {
-    static let exportCSV = Notification.Name("exportCSV")
+    static let exportGradedPDFs   = Notification.Name("GraderApp.exportGradedPDFs")
+    static let exportGradesCSV    = Notification.Name("GraderApp.exportGradesCSV")
+    static let navigateStudent    = Notification.Name("GraderApp.navigateStudent")
+    static let navigateRubricItem = Notification.Name("GraderApp.navigateRubricItem")
+    static let movePageUp         = Notification.Name("GraderApp.movePageUp")
+    static let movePageDown       = Notification.Name("GraderApp.movePageDown")
+    static let rotatePage         = Notification.Name("GraderApp.rotatePage")
+}
+
+extension Array {
+    /// The element `offset` places after `index`, wrapping around at either end.
+    func cycled(from index: Int, by offset: Int) -> Element? {
+        guard !isEmpty else { return nil }
+        return self[((index + offset) % count + count) % count]
+    }
 }

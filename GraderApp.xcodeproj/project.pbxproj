@@ -7,6 +7,8 @@
 	objects = {
 
 /* Begin PBXBuildFile section */
+		C0FFEE0000000000000000B1 /* AnnotationStyle.swift in Sources */ = {isa = PBXBuildFile; fileRef = C0FFEE0000000000000000B2 /* AnnotationStyle.swift */; };
+		C0FFEE0000000000000000A1 /* SchemaV1.swift in Sources */ = {isa = PBXBuildFile; fileRef = C0FFEE0000000000000000A2 /* SchemaV1.swift */; };
 		0592B7D70983F3197546F666 /* AssignmentSidebarView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9760991382027D53C5E6D169 /* AssignmentSidebarView.swift */; };
 		0E51F28CFC775B3D65F192EC /* ScorePanelView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 12D5F4E75823E072D0676326 /* ScorePanelView.swift */; };
 		3B2C5B1DA67C285D11F9E405 /* CoursePicker.swift in Sources */ = {isa = PBXBuildFile; fileRef = 130AC4C1A282F5AF82AB5FF0 /* CoursePicker.swift */; };
@@ -29,6 +31,8 @@
 /* End PBXBuildFile section */
 
 /* Begin PBXFileReference section */
+		C0FFEE0000000000000000B2 /* AnnotationStyle.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AnnotationStyle.swift; sourceTree = "<group>"; };
+		C0FFEE0000000000000000A2 /* SchemaV1.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SchemaV1.swift; sourceTree = "<group>"; };
 		0FA76B5EE9992BF5FCFC9939 /* PDFViewerView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PDFViewerView.swift; sourceTree = "<group>"; };
 		12D5F4E75823E072D0676326 /* ScorePanelView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ScorePanelView.swift; sourceTree = "<group>"; };
 		130AC4C1A282F5AF82AB5FF0 /* CoursePicker.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CoursePicker.swift; sourceTree = "<group>"; };
@@ -108,6 +112,7 @@
 				578DAE91F702021B35E61D39 /* CourseManager.swift */,
 				A8F8A15347DB9A96F63642B5 /* GraderApp.swift */,
 				37A31B07B8BB7B750A371BA3 /* Models.swift */,
+				C0FFEE0000000000000000A2 /* SchemaV1.swift */,
 			);
 			path = GraderApp;
 			sourceTree = "<group>";
@@ -126,6 +131,7 @@
 				95580A073C3C1A209DA1EEB1 /* CSVExporter.swift */,
 				66E35F038E43CA7973462169 /* PDFExporter.swift */,
 				B929FCD8DF21B160D8694496 /* PDFScaler.swift */,
+				C0FFEE0000000000000000B2 /* AnnotationStyle.swift */,
 				A1A2B3C4D5E6F70102030406 /* ShortcutSettings.swift */,
 			);
 			path = Helpers;
@@ -220,8 +226,10 @@
 				93A44FCCB28930712E5989FE /* GraderApp.swift in Sources */,
 				57DB48469F9F2CD9F50EC60B /* ImporterView.swift in Sources */,
 				84E17746A764B1A3357C9CDB /* Models.swift in Sources */,
+				C0FFEE0000000000000000A1 /* SchemaV1.swift in Sources */,
 				D483966583C864E9F985EB37 /* PDFExporter.swift in Sources */,
 				8F97CD5529AFADCE48930C71 /* PDFScaler.swift in Sources */,
+				C0FFEE0000000000000000B1 /* AnnotationStyle.swift in Sources */,
 				DEF406FD7E27D6BF05D0A18A /* PDFViewerView.swift in Sources */,
 				D1C5398C9D4E5F4D64F2C66D /* RosterView.swift in Sources */,
 				CB412AE0C660E0509EB7B5A3 /* RubricEditorView.swift in Sources */,

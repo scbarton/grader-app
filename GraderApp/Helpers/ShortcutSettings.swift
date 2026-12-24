@@ -25,15 +25,27 @@ enum ShortcutAction: String, CaseIterable, Identifiable {
         }
     }
 
+    /// The tool this key switches to (nil for Rotate Page, which acts at once).
+    var tool: AnnotationTool? {
+        switch self {
+        case .pointer:     .pointer
+        case .comment:     .text
+        case .highlight:   .highlight
+        case .handwriting: .ink
+        case .delete:      .delete
+        case .grade:       .grade
+        case .rotate:      nil
+        case .correct:     .stamp(.correct)
+        case .incorrect:   .stamp(.incorrect)
+        case .partial:     .stamp(.partial)
+        case .question:    .stamp(.question)
+        }
+    }
+
     /// Emoji shown alongside the stamp actions in the settings pane.
     var symbol: String? {
-        switch self {
-        case .correct:   "✅"
-        case .incorrect: "❌"
-        case .partial:   "🆗"
-        case .question:  "❓"
-        default:         nil
-        }
+        if case .stamp(let type)? = tool { return type.symbol }
+        return nil
     }
 
     var defaultKey: String {

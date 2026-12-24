@@ -1,12 +1,19 @@
 import AppKit
 import SwiftData
 import UniformTypeIdentifiers
+import os
 
+@MainActor
 @Observable
 final class CourseManager {
     var bundleURL: URL?
     var modelContainer: ModelContainer?
+    /// New for every open, even of the same course, so the window rebuilds its views instead of
+    /// keeping selections that point into the previous course's container.
+    private(set) var sessionID = UUID()
     var isOpen: Bool { bundleURL != nil && modelContainer != nil }
+
+    private static let log = Logger(subsystem: "org.powrbox.grader", category: "course")
     private(set) var recentURLs: [URL] = []
 
     private static let recentsKey = "GraderApp.recentCourses"
@@ -62,14 +69,18 @@ final class CourseManager {
         securityScopedURL = url
         securityScopedAccessing = accessing
 
-        let storeURL = url.appendingPathComponent("course.sqlite")
-        let config = ModelConfiguration(url: storeURL)
-        let container = try ModelContainer(
-            for: Assignment.self, RosterEntry.self,
-            configurations: config
-        )
+        let container: ModelContainer
+        do {
+            container = try Self.makeContainer(storeURL: url.appendingPathComponent("course.sqlite"))
+        } catch {
+            if accessing { url.stopAccessingSecurityScopedResource() }
+            securityScopedURL = nil
+            securityScopedAccessing = false
+            throw error
+        }
         modelContainer = container
         bundleURL = url
+        sessionID = UUID()
 
         // Ensure PDFs directory exists
         try FileManager.default.createDirectory(
@@ -78,6 +89,33 @@ final class CourseManager {
         )
 
         addToRecents(url)
+    }
+
+    /// Opens the store, migrating it to the current schema. A store last saved by a build older
+    /// than schema V1 (for example, before score buttons existed) matches no version in the plan,
+    /// so it is first brought up to V1 with an inferred migration and the plan then runs again.
+    static func makeContainer(storeURL: URL) throws -> ModelContainer {
+        let schema = Schema(versionedSchema: GraderSchemaV2.self)
+        let config = ModelConfiguration(schema: schema, url: storeURL)
+        do {
+            return try ModelContainer(for: schema, migrationPlan: GraderMigrationPlan.self, configurations: config)
+        } catch {
+            log.notice("Staged migration failed (\(error.localizedDescription, privacy: .public)); upgrading to V1 first")
+            do {
+                let v1 = Schema(versionedSchema: GraderSchemaV1.self)
+                let legacy = try ModelContainer(for: v1, configurations: ModelConfiguration(schema: v1, url: storeURL))
+                try legacy.mainContext.save()
+            }
+            return try ModelContainer(for: schema, migrationPlan: GraderMigrationPlan.self, configurations: config)
+        }
+    }
+
+    /// Writes pending SwiftData changes now rather than waiting for autosave.
+    func save() {
+        guard let context = modelContainer?.mainContext, context.hasChanges else { return }
+        do { try context.save() } catch {
+            Self.log.error("Course save failed: \(error.localizedDescription, privacy: .public)")
+        }
     }
 
     // MARK: - Recents (security-scoped bookmarks for sandbox compatibility)
@@ -126,31 +164,16 @@ final class CourseManager {
         recentURLs = []
     }
 
+    /// Saves, releases the store, and only then gives up file access, so the final write
+    /// happens while the course folder is still reachable under the sandbox.
     func closeCourse() {
+        save()
+        modelContainer = nil
+        bundleURL = nil
         if securityScopedAccessing {
             securityScopedURL?.stopAccessingSecurityScopedResource()
         }
         securityScopedURL = nil
         securityScopedAccessing = false
-        modelContainer = nil
-        bundleURL = nil
     }
-
-    // MARK: - PDF path helpers
-
-    /// Folder for a given assignment's PDFs inside the bundle.
-    func pdfDirectory(for assignment: Assignment) -> URL? {
-        guard let base = bundleURL else { return nil }
-        let safe = assignment.name
-            .replacingOccurrences(of: "/", with: "-")
-            .replacingOccurrences(of: ":", with: "-")
-        return base.appendingPathComponent("PDFs/\(safe)")
-    }
-
-    /// Full URL for a student's PDF.
-    func pdfURL(for student: Student) -> URL? {
-        guard let base = bundleURL, !student.pdfRelativePath.isEmpty else { return nil }
-        return base.appendingPathComponent(student.pdfRelativePath)
-    }
-
 }

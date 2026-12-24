@@ -3,17 +3,6 @@ import PDFKit
 import AppKit
 import os
 
-extension Notification.Name {
-    static let navigateStudent    = Notification.Name("GraderApp.navigateStudent")
-    static let navigateRubricItem = Notification.Name("GraderApp.navigateRubricItem")
-}
-
-extension Notification.Name {
-    static let movePageUp   = Notification.Name("GraderApp.movePageUp")
-    static let movePageDown = Notification.Name("GraderApp.movePageDown")
-    static let rotatePage   = Notification.Name("GraderApp.rotatePage")
-}
-
 // MARK: - Annotation tool model
 
 enum AnnotationTool: Equatable, Hashable {
@@ -37,23 +26,17 @@ enum AnnotationTool: Equatable, Hashable {
             }
         }
 
-        var color: NSColor {
+        var action: ShortcutAction {
             switch self {
-            case .correct:   .systemGreen
-            case .incorrect: .systemRed
-            case .partial:   .systemBlue
-            case .question:  .systemOrange
+            case .correct:   .correct
+            case .incorrect: .incorrect
+            case .partial:   .partial
+            case .question:  .question
             }
         }
 
-        var label: String {
-            switch self {
-            case .correct:   "Correct (V)"
-            case .incorrect: "Incorrect (X)"
-            case .partial:   "OK / Partial (K)"
-            case .question:  "Question (Q)"
-            }
-        }
+        /// "Correct (V)", with the key currently bound in Settings
+        var label: String { "\(action.title) (\(ShortcutSettings.shared.key(for: action).uppercased()))" }
     }
 }
 
@@ -77,12 +60,6 @@ struct PDFViewerView: NSViewRepresentable {
         view.autoresizingMask = [.width, .height]
         context.coordinator.pdfView = view
 
-        NotificationCenter.default.addObserver(
-            context.coordinator,
-            selector: #selector(Coordinator.highlightSelection),
-            name: AnnotationToolbar.highlightNotification,
-            object: nil
-        )
         NotificationCenter.default.addObserver(
             context.coordinator, selector: #selector(Coordinator.movePageUp), name: .movePageUp, object: nil)
         NotificationCenter.default.addObserver(
@@ -119,7 +96,7 @@ struct PDFViewerView: NSViewRepresentable {
         context.coordinator.toolBinding = _tool
         context.coordinator.student = student
         context.coordinator.assignment = assignment
-        context.coordinator.rubricItems = assignment.rubricItems.sorted { $0.order < $1.order }
+        context.coordinator.rubricItems = assignment.sortedRubricItems
 
         // Scroll to grade stamp when targeted problem changes
         let oldTargetID = context.coordinator.targetedRubricItem?.id
@@ -132,18 +109,21 @@ struct PDFViewerView: NSViewRepresentable {
             ? nil
             : bundleURL.appendingPathComponent(student.pdfRelativePath)
 
-        let newSnapshot = Dictionary(uniqueKeysWithValues: student.scores.map { ($0.rubricItemID, $0.points) })
+        let newSnapshot = Coordinator.gradeSnapshot(rubric: context.coordinator.rubricItems, student: student)
 
-        if url != context.coordinator.loadedURL {
+        if url != context.coordinator.documentURL {
             // Student changed: clear selection (avoids touching a stale annotation's color
             // in savePDF), save the current PDF, then load the new one.
             pdfView.selectAnnotation(nil)
-            context.coordinator.savePDFIfNeeded()
+            context.coordinator.savePDF()
+            // Undo actions capture the previous student's document and scores; drop them so
+            // Cmd+Z can't change a PDF that is no longer on screen.
+            pdfView.undoManager?.removeAllActions(withTarget: context.coordinator)
+            pdfView.undoManager?.removeAllActions(withTarget: pdfView)
             context.coordinator.scoreSnapshot = newSnapshot
-            context.coordinator.loadedURL = url
-            if let url {
-                pdfView.document = PDFDocument(url: url)
-                context.coordinator.currentURL = url
+            context.coordinator.documentURL = url
+            pdfView.document = url.flatMap { PDFDocument(url: $0) }
+            if url != nil {
                 pdfView.autoScales = true
                 DispatchQueue.main.async {
                     pdfView.autoScales = false
@@ -156,14 +136,16 @@ struct PDFViewerView: NSViewRepresentable {
                     DispatchQueue.main.async {
                         context.coordinator.ensureQuizStamps()
                         context.coordinator.refreshAnnotationColors()
+                        // Stamps and summary may predate a rubric rename or a changed max
+                        context.coordinator.refreshGradeAnnotations(createSummary: false)
                         context.coordinator.scrollToRelevantStamp()
                         pdfView.scheduleSharpen()
                     }
                 }
             }
             DispatchQueue.main.async { pdfView.window?.makeFirstResponder(pdfView) }
-        } else if newSnapshot.compactMapValues({ $0 }) != context.coordinator.scoreSnapshot.compactMapValues({ $0 }) {
-            // Same student, actual point values changed (ignore nil-score object creation).
+        } else if newSnapshot != context.coordinator.scoreSnapshot {
+            // Same student: a score, problem name or max changed.
             context.coordinator.scoreSnapshot = newSnapshot
             if context.coordinator.pdfView?.document != nil {
                 context.coordinator.refreshGradeAnnotations()
@@ -175,15 +157,24 @@ struct PDFViewerView: NSViewRepresentable {
 
     final class Coordinator: NSObject, AnnotationDelegate {
         weak var pdfView: AnnotatingPDFView?
-        var loadedURL: URL?
-        var currentURL: URL?
+        /// The file the displayed document is saved to (nil when the student has no PDF)
+        var documentURL: URL?
         var toolBinding: Binding<AnnotationTool>?
         var student: Student?
         var assignment: Assignment?
         var rubricItems: [RubricItem] = []
         var targetedRubricItem: RubricItem?
-        var scoreSnapshot: [UUID: Double?] = [:]
+        var scoreSnapshot: [String] = []
         var focusMonitor: Any?
+        /// Files whose save failure was already reported, so a failing disk doesn't alert on every edit
+        private var reportedSaveFailures = Set<URL>()
+
+        /// Everything the stamps and summary show: each problem's name, max and score, in order.
+        static func gradeSnapshot(rubric: [RubricItem], student: Student) -> [String] {
+            rubric.map { item in
+                "\(item.id)|\(item.name)|\(item.maxPoints)|\(student.score(for: item)?.points.map { "\($0)" } ?? "-")"
+            }
+        }
 
         // Keyboard grade input state
         private var gradeInputBuffer = ""
@@ -235,24 +226,6 @@ struct PDFViewerView: NSViewRepresentable {
             }
         }
 
-        func pdfViewApplyHighlight(_ view: AnnotatingPDFView) {
-            highlightSelection()
-        }
-
-        // Called by toolbar button notification AND by H key press
-        @objc func highlightSelection() {
-            guard let pdfView, let selection = pdfView.currentSelection else { return }
-            for page in selection.pages {
-                let bounds = selection.bounds(for: page)
-                guard bounds != .zero else { continue }
-                let annotation = PDFAnnotation(bounds: bounds, forType: .highlight, withProperties: nil)
-                // Use full opacity — PDF highlight blend mode handles the translucency on render
-                annotation.color = NSColor(calibratedRed: 1, green: 0.85, blue: 0, alpha: 1)
-                addAnnotationWithUndo(annotation, to: page)
-            }
-            pdfView.clearSelection()
-        }
-
         // Called by toolbar buttons (page-management bank)
         @objc func movePageUp()   { pdfView?.moveCurrentPage(by: -1) }
         @objc func movePageDown() { pdfView?.moveCurrentPage(by: 1) }
@@ -260,13 +233,12 @@ struct PDFViewerView: NSViewRepresentable {
 
         func pdfViewDidDrawHighlight(bounds: CGRect, on page: PDFPage) {
             let ann = PDFAnnotation(bounds: bounds, forType: .highlight, withProperties: nil)
-            ann.color = NSColor(calibratedRed: 1, green: 0.85, blue: 0, alpha: 1)
+            ann.color = GraderPalette.highlight
             addAnnotationWithUndo(ann, to: page)
         }
 
         // Freehand handwriting (Z). `points` are in page coordinates. Stored as a PDF /Ink
         // annotation: bounds = padded stroke bbox, path added relative to bounds origin.
-        static let inkColor = NSColor(red: 0.55, green: 0.15, blue: 0.75, alpha: 1)  // violet
         static let inkLineWidth: CGFloat = 1.5
 
         func pdfViewDidDrawInk(points: [CGPoint], on page: PDFPage) {
@@ -281,7 +253,7 @@ struct PDFViewerView: NSViewRepresentable {
             let pad = Self.inkLineWidth + 2
             let bbox = path.bounds.insetBy(dx: -pad, dy: -pad)
             let ann = PDFAnnotation(bounds: bbox, forType: .ink, withProperties: nil)
-            ann.color = Self.inkColor
+            ann.color = GraderPalette.ink
             let border = PDFBorder()
             border.lineWidth = Self.inkLineWidth
             ann.border = border
@@ -314,17 +286,13 @@ struct PDFViewerView: NSViewRepresentable {
         private func showTextAnnotation(page: PDFPage, at point: CGPoint) {
             pdfView?.showInlineComment(at: point, on: page) { [weak self] text in
                 guard let self else { return }
-                let rotated = page.rotation % 360 == 90 || page.rotation % 360 == 270
-                let textExtent = max(AnnotationStyle.minCommentHeight,
-                                     AnnotationStyle.boxHeight(for: text, width: 200, font: Coordinator.textFont))
-                let (w, h): (CGFloat, CGFloat) = rotated ? (textExtent, 200) : (200, textExtent)
+                let width = AnnotationStyle.commentWidth
+                let textExtent = AnnotationStyle.commentHeight(for: text, width: width)
+                let (w, h) = page.isQuarterTurned ? (textExtent, width) : (width, textExtent)
                 let bounds = page.clampToPage(CGRect(x: point.x, y: point.y - h / 2, width: w, height: h))
                 let annotation = PDFAnnotation(bounds: bounds, forType: .freeText, withProperties: nil)
                 annotation.contents = text
-                annotation.color = Coordinator.commentColor
-                annotation.fontColor = Coordinator.commentFontColor
-                annotation.font = Coordinator.textFont
-                annotation.border = Coordinator.noBorder()
+                Self.applyStyle(to: annotation)
                 self.addAnnotationWithUndo(annotation, to: page)
             }
         }
@@ -334,11 +302,9 @@ struct PDFViewerView: NSViewRepresentable {
             let bounds = CGRect(x: point.x, y: point.y - size / 2, width: size, height: size)
             let annotation = PDFAnnotation(bounds: bounds, forType: .freeText, withProperties: nil)
             annotation.contents = type.symbol
-            annotation.font = Coordinator.emojiFont
-            annotation.color = .clear
-            annotation.border = Coordinator.noBorder()
             annotation.alignment = .center
-            annotation.userName = "grader.emoji"
+            annotation.userName = AnnotationKind.emojiTag
+            Self.applyStyle(to: annotation)
             addAnnotationWithUndo(annotation, to: page)
         }
 
@@ -349,98 +315,71 @@ struct PDFViewerView: NSViewRepresentable {
             placeGradeStamp(for: item, at: point, on: page)
         }
 
-        func refreshGradeAnnotations() {
-            guard let doc = pdfView?.document, let student = student else { return }
+        /// Rewrites every grade stamp and the summary from the current rubric and scores.
+        /// `createSummary: false` (on load) only updates a summary that already exists, so just
+        /// viewing an ungraded student doesn't add one.
+        func refreshGradeAnnotations(createSummary: Bool = true) {
+            guard let doc = pdfView?.document, let student else { return }
             ensureQuizStamps()
             var didUpdate = false
             for item in rubricItems {
-                let tag = "grader.grade.\(item.id.uuidString)"
-                let score = student.scores.first { $0.rubricItemID == item.id }
-                let earnedText = score?.points.map { fmtPts($0) } ?? "—"
-                let newText = "\(item.name)\n\(earnedText) / \(fmtPts(item.maxPoints))"
-                for i in 0..<doc.pageCount {
-                    guard let page = doc.page(at: i) else { continue }
-                    for ann in page.annotations where ann.userName == tag {
-                        if ann.contents != newText {
-                            ann.contents = newText
-                            ann.color = NSColor(red: 1.0, green: 251/255, blue: 179/255, alpha: 0.5)
-                            didUpdate = true
-                        }
-                    }
+                let newText = GradeText.stamp(item: item, points: student.score(for: item)?.points)
+                for (_, ann) in doc.annotations(ofKind: .gradeStamp(rubricItemID: item.id)) where ann.contents != newText {
+                    ann.contents = newText
+                    ann.color = GraderPalette.gradeFill()
+                    didUpdate = true
                 }
             }
-            if updateSummary() { didUpdate = true }
+            if updateSummary(create: createSummary) { didUpdate = true }
             if didUpdate { savePDF() }
         }
 
-        func clearGraderAnnotations() {
-            guard let doc = pdfView?.document else { return }
-            for i in 0..<doc.pageCount {
-                guard let page = doc.page(at: i) else { continue }
-                let grader = page.annotations.filter { $0.userName?.hasPrefix("grader.") == true }
-                grader.forEach { page.removeAnnotation($0) }
+        /// Style for each kind of FreeText annotation Grader makes. Also re-applied on load:
+        ///
+        /// A PDF annotation's color entry (/C) is RGB-only and cannot store alpha, so a
+        /// translucent annotation reloads with an opaque color and PDFKit then regenerates an
+        /// opaque appearance: comments and grade stamps lose their transparency and emoji gain
+        /// a background after a round-trip. Re-assigning `ann.color = ann.color` does NOT help
+        /// (it re-reads the already-opaque value); the intended color must be set explicitly.
+        /// Since macOS 27, PDFKit also drops /DA on load: every FreeText reloads as black
+        /// Helvetica 12 with a 1pt border, and the appearance regenerated by touching .color
+        /// bakes that in. So font, fontColor and border are reasserted alongside color.
+        ///
+        /// This marks the annotation dirty (forcing appearance regeneration on the next save).
+        /// That is safe from the "baking" bug because iPad handwriting-ink pages are rasterized
+        /// at import (see PDFScaler.rasterizeMarkedUpPagesIfNeeded).
+        static func applyStyle(to ann: PDFAnnotation) {
+            switch ann.kind {
+            case .emoji:
+                ann.color = .clear
+                ann.font = AnnotationStyle.emojiFont
+            case .summary, .translucentSummary:
+                ann.color = GraderPalette.gradeFill(alpha: ann.kind == .summary ? 1 : 0.5)
+                ann.font = AnnotationStyle.font
+                ann.fontColor = GraderPalette.gradeText
+            case .gradeStamp:
+                ann.color = GraderPalette.gradeFill()
+                ann.font = AnnotationStyle.font
+                ann.fontColor = GraderPalette.gradeText
+            case .comment, .other:
+                ann.color = GraderPalette.commentFill
+                ann.font = AnnotationStyle.font
+                ann.fontColor = GraderPalette.commentText
             }
-            savePDF()
+            ann.border = AnnotationStyle.noBorder()
         }
 
-        // On load: re-apply each FreeText annotation's intended background color, WITH its alpha.
-        //
-        // A PDF annotation's color entry (/C) is RGB-only and cannot store alpha, so a translucent
-        // annotation reloads with an opaque color and PDFKit then regenerates an opaque appearance —
-        // comments/grade stamps lose their transparency and emoji gain a background after a round-trip.
-        // Re-assigning `ann.color = ann.color` does NOT help (it re-reads the already-opaque value);
-        // we must set the intended color with its alpha explicitly, keyed by annotation type.
-        //
-        // This marks the annotation dirty (forcing appearance regeneration on the next save). That is
-        // safe from the "baking" bug because iPad handwriting-ink pages are rasterized at import
-        // (see PDFScaler.rasterizeInkIfNeeded) — regeneration only flattens into content on vector-ink
-        // pages, which no longer exist after import.
-        static let commentColor     = NSColor(red: 0.95, green: 0.92, blue: 1.0, alpha: 0.5)
-        static let commentFontColor = NSColor(red: 0.45, green: 0, blue: 0.6, alpha: 1)
-        static let gradeColor       = NSColor(red: 1.0, green: 251/255, blue: 179/255, alpha: 0.5)
-        static let gradeFontColor   = NSColor(red: 0, green: 0.40, blue: 0.12, alpha: 1)  // dark green
-        static let summaryColor     = NSColor(red: 1.0, green: 251/255, blue: 179/255, alpha: 1.0)
-        static var textFont: NSFont { AnnotationStyle.font }
-        static let emojiFont        = NSFont(name: "Helvetica", size: 12) ?? NSFont.systemFont(ofSize: 12)
-
-        static func noBorder() -> PDFBorder {
-            let b = PDFBorder()
-            b.lineWidth = 0
-            return b
-        }
-
-        // Since macOS 27, PDFKit drops /DA on load: every FreeText reloads as black Helvetica 12
-        // with a 1pt border, and the appearance regenerated by touching .color bakes that in.
-        // So font, fontColor and border must be reasserted alongside color.
+        /// On load (and when the font size setting changes): restyle every FreeText
+        /// annotation and fit its box to the current font size.
         func refreshAnnotationColors() {
             guard let doc = pdfView?.document else { return }
-            for i in 0..<doc.pageCount {
-                guard let page = doc.page(at: i) else { continue }
-                for ann in page.annotations {
-                    if ann.isReadOnly { ann.isReadOnly = false }
-                    // Only FreeText annotations (comments, grade stamps, summary, emoji) carry a
-                    // background color that loses alpha; highlights use a blend mode and are left alone.
-                    guard let t = ann.type, t.hasSuffix("FreeText") else { continue }
-                    switch ann.userName {
-                    case "grader.emoji":
-                        ann.color = .clear
-                        ann.font = Coordinator.emojiFont
-                    case "grader.summary":
-                        ann.color = Coordinator.summaryColor
-                        ann.font = Coordinator.textFont
-                        ann.fontColor = Coordinator.gradeFontColor
-                    case let name? where name.hasPrefix("grader."):
-                        ann.color = Coordinator.gradeColor
-                        ann.font = Coordinator.textFont
-                        ann.fontColor = Coordinator.gradeFontColor
-                    default:
-                        ann.color = Coordinator.commentColor
-                        ann.font = Coordinator.textFont
-                        ann.fontColor = Coordinator.commentFontColor
-                    }
-                    ann.border = Coordinator.noBorder()
-                    fitToFontSize(ann, on: page)
-                }
+            for (page, ann) in doc.allAnnotations {
+                if ann.isReadOnly { ann.isReadOnly = false }
+                // Only FreeText annotations (comments, grade stamps, summary, emoji) carry a
+                // background color that loses alpha; highlights use a blend mode and are left alone.
+                guard ann.isFreeText else { continue }
+                Self.applyStyle(to: ann)
+                fitToFontSize(ann, on: page)
             }
         }
 
@@ -448,23 +387,22 @@ struct PDFViewerView: NSViewRepresentable {
         /// size on load, so the setting decides) and pulls boxes saved partly off the page back on,
         /// so their handles can be reached.
         private func fitToFontSize(_ ann: PDFAnnotation, on page: PDFPage) {
-            let name = ann.userName ?? ""
-            guard name != "grader.emoji" else { return }
             let b = ann.bounds.standardized
             var fitted = b
-            if name.hasPrefix(AnnotatingPDFView.summaryTag) {
+            switch ann.kind {
+            case .emoji:
+                return
+            case .summary, .translucentSummary:
                 // Generated: always fit the text, anchored at the top-right corner
-                let size = summarySize(for: ann.contents ?? "")
+                let size = AnnotationStyle.summarySize(for: ann.contents ?? "")
                 fitted = CGRect(x: b.maxX - size.width, y: b.maxY - size.height, width: size.width, height: size.height)
-            } else if name.hasPrefix("grader.grade.") {
-                let rotated = page.rotation % 360 == 90 || page.rotation % 360 == 270
-                let size = AnnotationStyle.gradeStampSize(rotated: rotated)
+            case .gradeStamp:
+                let size = AnnotationStyle.gradeStampSize(rotated: page.isQuarterTurned)
                 fitted = CGRect(x: b.minX, y: b.midY - size.height / 2, width: size.width, height: size.height)
-            } else if !name.hasPrefix("grader."), page.rotation % 180 == 0 {
+            case .comment, .other:
                 // Comment: grow to fit its text, but never shrink a box the grader sized by hand
-                let needed = max(AnnotationStyle.minCommentHeight,
-                                 AnnotationStyle.boxHeight(for: ann.contents ?? "", width: b.width,
-                                                           font: Coordinator.textFont))
+                guard page.rotation % 180 == 0 else { break }
+                let needed = AnnotationStyle.commentHeight(for: ann.contents ?? "", width: b.width)
                 if needed > b.height + 0.5 {
                     fitted = CGRect(x: b.minX, y: b.midY - needed / 2, width: b.width, height: needed)
                 }
@@ -472,14 +410,11 @@ struct PDFViewerView: NSViewRepresentable {
             fitted = page.clampToPage(fitted)
             guard abs(fitted.minX - b.minX) > 0.5 || abs(fitted.minY - b.minY) > 0.5 ||
                   abs(fitted.width - b.width) > 0.5 || abs(fitted.height - b.height) > 0.5 else { return }
-            // Remove and re-add so PDFKit redraws at the new size instead of leaving a ghost
-            page.removeAnnotation(ann)
-            ann.bounds = fitted
-            page.addAnnotation(ann)
+            page.setBounds(fitted, of: ann)
         }
 
         // TODO: moving a quiz grade stamp with the pointer tool doesn't update the stored
-        // position or propagate to other students — re-placing with the grade tool is the fix.
+        // position or propagate to other students; re-placing with the grade tool is the fix.
 
         // Scroll so the annotation is visible with ~2 cm of space above it.
         private func scrollAbove(_ ann: PDFAnnotation, on page: PDFPage) {
@@ -489,52 +424,28 @@ struct PDFViewerView: NSViewRepresentable {
         }
 
         func scrollToGradeStamp(for item: RubricItem) {
-            guard let doc = pdfView?.document else { return }
-            let tag = "grader.grade.\(item.id.uuidString)"
-            for i in 0..<doc.pageCount {
-                guard let page = doc.page(at: i) else { continue }
-                if let ann = page.annotations.first(where: { $0.userName == tag }) {
-                    scrollAbove(ann, on: page)
-                    return
-                }
-            }
+            guard let doc = pdfView?.document,
+                  let (page, ann) = doc.annotations(ofKind: .gradeStamp(rubricItemID: item.id)).first else { return }
+            scrollAbove(ann, on: page)
         }
 
         func scrollToRelevantStamp() {
             guard let doc = pdfView?.document else { return }
-            // Try the targeted rubric item first
-            if let item = targetedRubricItem {
-                let tag = "grader.grade.\(item.id.uuidString)"
-                for i in 0..<doc.pageCount {
-                    guard let page = doc.page(at: i) else { continue }
-                    if let ann = page.annotations.first(where: { $0.userName == tag }) {
-                        scrollAbove(ann, on: page)
-                        return
-                    }
-                }
+            // The targeted problem's stamp first; otherwise the last stamp in page order
+            // (grading proceeds top to bottom)
+            let stamps = doc.allAnnotations.filter { $0.annotation.kind.isGradeStamp }
+            let target = targetedRubricItem.flatMap { item in
+                stamps.first { $0.annotation.kind == .gradeStamp(rubricItemID: item.id) }
             }
-            // Fallback: last grade stamp by page order (grading proceeds top to bottom)
-            for i in stride(from: doc.pageCount - 1, through: 0, by: -1) {
-                guard let page = doc.page(at: i) else { continue }
-                if let ann = page.annotations.first(where: { $0.userName?.hasPrefix("grader.grade.") == true }) {
-                    scrollAbove(ann, on: page)
-                    return
-                }
-            }
+            if let (page, ann) = target ?? stamps.last { scrollAbove(ann, on: page) }
         }
 
         private func placeGradeStamp(for item: RubricItem, at point: CGPoint, on page: PDFPage) {
             guard let doc = pdfView?.document else { return }
 
             // Collect and remove any existing stamp for this problem (saved for undo)
-            let tag = "grader.grade.\(item.id.uuidString)"
-            var previousStamps: [(PDFPage, PDFAnnotation)] = []
-            for i in 0..<doc.pageCount {
-                guard let p = doc.page(at: i) else { continue }
-                let existing = p.annotations.filter { $0.userName == tag }
-                previousStamps.append(contentsOf: existing.map { (p, $0) })
-                existing.forEach { p.removeAnnotation($0) }
-            }
+            let previousStamps = doc.annotations(ofKind: .gradeStamp(rubricItemID: item.id))
+            for (p, ann) in previousStamps { p.removeAnnotation(ann) }
 
             // Quiz: save canonical stamp position; capture previous for undo
             let prevPageIndex = item.stampPageIndex
@@ -546,17 +457,7 @@ struct PDFViewerView: NSViewRepresentable {
                 item.stampY = Double(point.y)
             }
 
-            let score = student?.scores.first { $0.rubricItemID == item.id }
-            let earnedText = score?.points.map { fmtPts($0) } ?? "—"
-            let text = "\(item.name)\n\(earnedText) / \(fmtPts(item.maxPoints))"
-
-            // On 90°/270° rotated pages the PDF axes are swapped, so swap w/h so the
-            // stamp appears wide and short rather than skinny and tall
-            let rotated = page.rotation % 360 == 90 || page.rotation % 360 == 270
-            let stampSize = AnnotationStyle.gradeStampSize(rotated: rotated)
-            let (w, h) = (stampSize.width, stampSize.height)
-            let bounds = CGRect(x: point.x, y: point.y - h / 2, width: w, height: h)
-            let ann = makeGradeAnnotation(text: text, bounds: bounds, tag: tag)
+            let ann = makeGradeStamp(for: item, at: point, on: page)
             page.addAnnotation(ann)
 
             pdfView?.undoManager?.registerUndo(withTarget: self) { coord in
@@ -580,107 +481,78 @@ struct PDFViewerView: NSViewRepresentable {
 
         func ensureQuizStamps() {
             guard assignment?.category == .quiz,
-                  let doc = pdfView?.document,
-                  let student = student else { return }
+                  let doc = pdfView?.document else { return }
             var didPlace = false
             for item in rubricItems {
                 guard let pageIndex = item.stampPageIndex,
                       let x = item.stampX,
                       let y = item.stampY,
-                      let page = doc.page(at: pageIndex) else { continue }
-                let tag = "grader.grade.\(item.id.uuidString)"
-                let alreadyPlaced = (0..<doc.pageCount).contains { i in
-                    doc.page(at: i)?.annotations.contains { $0.userName == tag } == true
-                }
-                guard !alreadyPlaced else { continue }
-                let score = student.scores.first { $0.rubricItemID == item.id }
-                let earnedText = score?.points.map { fmtPts($0) } ?? "—"
-                let text = "\(item.name)\n\(earnedText) / \(fmtPts(item.maxPoints))"
-                let rotated = page.rotation % 360 == 90 || page.rotation % 360 == 270
-                let stampSize = AnnotationStyle.gradeStampSize(rotated: rotated)
-                let (w, h) = (stampSize.width, stampSize.height)
-                let bounds = CGRect(x: CGFloat(x), y: CGFloat(y) - h / 2, width: w, height: h)
-                page.addAnnotation(makeGradeAnnotation(text: text, bounds: bounds, tag: tag))
+                      let page = doc.page(at: pageIndex),
+                      doc.annotations(ofKind: .gradeStamp(rubricItemID: item.id)).isEmpty else { continue }
+                page.addAnnotation(makeGradeStamp(for: item, at: CGPoint(x: x, y: y), on: page))
                 didPlace = true
             }
             if didPlace { savePDF() }
         }
 
-        @discardableResult
-        private func updateSummary() -> Bool {
-            guard let doc = pdfView?.document,
-                  let page1 = doc.page(at: 0),
-                  let student = student,
-                  !rubricItems.isEmpty else { return false }
-
-            var lines = ["Grade Summary"]
-            var totalEarned = 0.0, totalMax = 0.0
-            for item in rubricItems {
-                let score = student.scores.first { $0.rubricItemID == item.id }
-                let earned = score?.points
-                totalEarned += earned ?? 0
-                totalMax += item.maxPoints
-                let earnedStr = earned.map { fmtPts($0) } ?? "—"
-                lines.append("\(item.name): \(earnedStr)/\(fmtPts(item.maxPoints))")
-            }
-            lines.append("─────────────")
-            let pct = totalMax > 0 ? String(format: " (%.0f%%)", totalEarned / totalMax * 100) : ""
-            lines.append("Total: \(fmtPts(totalEarned))/\(fmtPts(totalMax))\(pct)")
-            let newText = lines.joined(separator: "\n")
-
-            let summaryTag = AnnotatingPDFView.summaryTag
-
-            // Match either the opaque ("grader.summary") or toggled-translucent
-            // ("grader.summary.translucent") summary so we update in place, never duplicate,
-            // and preserve the user's chosen transparency.
-            let size = summarySize(for: newText)
-            if let existing = page1.annotations.first(where: { $0.userName?.hasPrefix(summaryTag) == true }) {
-                // Keep the top-right corner where it is and fit the box to the text
-                let old = existing.bounds.standardized
-                let fitted = page1.clampToPage(CGRect(x: old.maxX - size.width, y: old.maxY - size.height,
-                                                      width: size.width, height: size.height))
-                let resized = abs(fitted.height - old.height) > 0.5 || abs(fitted.width - old.width) > 0.5
-                if existing.contents == newText && !resized { return false }
-                existing.contents = newText
-                if resized {
-                    // Remove and re-add so PDFKit redraws at the new size instead of leaving a ghost
-                    page1.removeAnnotation(existing)
-                    existing.bounds = fitted
-                    page1.addAnnotation(existing)
-                }
-                return true
-            }
-
-            let pageRect = page1.bounds(for: .mediaBox)
-            let bounds = CGRect(x: pageRect.width - size.width - 10, y: pageRect.height - size.height - 10,
-                                width: size.width, height: size.height)
-            page1.addAnnotation(makeGradeAnnotation(text: newText, bounds: bounds, tag: summaryTag, alpha: 1.0))
-            return true
-        }
-
-        /// Box size that fits the summary text at the annotation font size
-        private func summarySize(for text: String) -> CGSize {
-            let width = max(160, 16 * AnnotationStyle.fontSize)
-            return CGSize(width: width, height: AnnotationStyle.boxHeight(for: text, width: width, font: Coordinator.textFont))
-        }
-
-        private func makeGradeAnnotation(text: String, bounds: CGRect, tag: String, alpha: CGFloat = 0.5) -> PDFAnnotation {
+        /// A grade stamp for `item` whose left edge is at `point`, vertically centered on it.
+        /// On 90°/270° rotated pages the PDF axes are swapped, so width and height swap too and
+        /// the stamp still appears wide and short.
+        private func makeGradeStamp(for item: RubricItem, at point: CGPoint, on page: PDFPage) -> PDFAnnotation {
+            let size = AnnotationStyle.gradeStampSize(rotated: page.isQuarterTurned)
+            let bounds = CGRect(x: point.x, y: point.y - size.height / 2, width: size.width, height: size.height)
             let ann = PDFAnnotation(bounds: bounds, forType: .freeText, withProperties: nil)
-            ann.contents = text
-            ann.font = Coordinator.textFont
-            ann.fontColor = NSColor(red: 0, green: 0.40, blue: 0.12, alpha: 1)  // dark green
-            ann.color = NSColor(red: 1.0, green: 251/255, blue: 179/255, alpha: alpha)
-            ann.userName = tag
-            let border = PDFBorder()
-            border.lineWidth = 0
-            ann.border = border
+            ann.contents = GradeText.stamp(item: item, points: student?.score(for: item)?.points)
+            ann.userName = AnnotationKind.gradeStampTag(for: item.id)
+            Self.applyStyle(to: ann)
             return ann
         }
 
-        private func fmtPts(_ val: Double) -> String {
-            val.truncatingRemainder(dividingBy: 1) == 0 ? String(Int(val)) : String(format: "%.1f", val)
+        /// Writes the grade summary on page 1: updates it in place (keeping its top-right corner
+        /// and the grader's choice of transparency), removes any duplicates, and creates it if
+        /// `create` is set and there is none. Returns true if anything changed.
+        @discardableResult
+        private func updateSummary(create: Bool = true) -> Bool {
+            guard let doc = pdfView?.document,
+                  let page1 = doc.page(at: 0),
+                  let student,
+                  !rubricItems.isEmpty else { return false }
+
+            let newText = GradeText.summary(rubric: rubricItems, student: student)
+            let size = AnnotationStyle.summarySize(for: newText)
+
+            let summaries = doc.allAnnotations.filter { $0.annotation.kind.isSummary }
+            if let (page, existing) = summaries.first {
+                // Undo can bring back a deleted summary after a new one was made; keep one.
+                var changed = false
+                for (p, extra) in summaries.dropFirst() { p.removeAnnotation(extra); changed = true }
+                // Keep the top-right corner where it is and fit the box to the text
+                let old = existing.bounds.standardized
+                let fitted = page.clampToPage(CGRect(x: old.maxX - size.width, y: old.maxY - size.height,
+                                                     width: size.width, height: size.height))
+                let resized = abs(fitted.height - old.height) > 0.5 || abs(fitted.width - old.width) > 0.5
+                if existing.contents != newText { existing.contents = newText; changed = true }
+                if resized { page.setBounds(fitted, of: existing); changed = true }
+                return changed
+            }
+
+            guard create else { return false }
+            let pageRect = page1.bounds(for: .mediaBox)
+            let bounds = CGRect(x: pageRect.width - size.width - 10, y: pageRect.height - size.height - 10,
+                                width: size.width, height: size.height)
+            let summary = PDFAnnotation(bounds: bounds, forType: .freeText, withProperties: nil)
+            summary.contents = newText
+            summary.userName = AnnotationKind.summaryTag
+            Self.applyStyle(to: summary)
+            page1.addAnnotation(summary)
+            return true
         }
 
+        // MARK: - Keyboard grade entry
+
+        /// Digits and "." type the targeted problem's score, ⌫ edits it, Escape clears it.
+        /// Returns false for keys it doesn't handle (⌫ with nothing to erase falls through to
+        /// deleting a selected annotation).
         func handleGradeKey(_ event: NSEvent) -> Bool {
             let raw = event.charactersIgnoringModifiers ?? ""
             let isDigit = raw.count == 1 && raw.unicodeScalars.allSatisfy { CharacterSet.decimalDigits.contains($0) }
@@ -688,20 +560,25 @@ struct PDFViewerView: NSViewRepresentable {
             let isBack  = event.keyCode == 51  // ⌫
             let isEsc   = event.keyCode == 53  // Escape → clear the targeted score
             guard isDigit || isDot || isBack || isEsc else { return false }
-            guard let item = targetedRubricItem, let student = student else { return false }
+            guard let item = targetedRubricItem, let student else { return false }
+            // A problem added after this student was imported may have no score yet
+            let score = student.ensureScore(for: item)
 
             if isEsc {
                 gradeInputBuffer = ""
-                student.scores.first(where: { $0.rubricItemID == item.id })?.points = nil
+                setScore(score, to: nil, actionName: "Clear Score")
                 return true
             }
 
-            // Start a new score when the problem or student changes, or after a pause
+            // Start over when the problem or student changes, after a pause, or when the score
+            // was changed some other way (score panel, quick button, undo). ⌫ then edits the
+            // score as it stands, never a stale buffer.
             let now = Date()
             let paused = now.timeIntervalSince(gradeInputLastKey) > Coordinator.gradeInputPause
             gradeInputLastKey = now
-            if item.id != gradeInputItemID || student.id != gradeInputStudentID || (paused && !isBack) {
-                gradeInputBuffer = ""
+            if item.id != gradeInputItemID || student.id != gradeInputStudentID || paused
+                || Self.value(of: gradeInputBuffer) != score.points {
+                gradeInputBuffer = isBack ? (score.points?.pointsText ?? "") : ""
                 gradeInputItemID    = item.id
                 gradeInputStudentID = student.id
             }
@@ -709,34 +586,42 @@ struct PDFViewerView: NSViewRepresentable {
             if isDigit || isDot {
                 if isDot && gradeInputBuffer.contains(".") { return true }  // one dot only
                 let appended = gradeInputBuffer + raw
-                let appendedValue = Double(appended.hasSuffix(".") ? String(appended.dropLast()) : appended) ?? 0
                 // A digit that would push past the max starts a new score ("5" then "4" on a 10-pt problem → 4)
-                gradeInputBuffer = appendedValue > item.maxPoints ? (isDot ? "0." : raw) : appended
+                gradeInputBuffer = (Self.value(of: appended) ?? 0) > item.maxPoints ? (isDot ? "0." : raw) : appended
             } else {
                 if gradeInputBuffer.isEmpty { return false }  // let annotation-delete handle ⌫
                 gradeInputBuffer.removeLast()
             }
 
-            guard let score = student.scores.first(where: { $0.rubricItemID == item.id }) else { return true }
-            let parseStr = gradeInputBuffer.hasSuffix(".") ? String(gradeInputBuffer.dropLast()) : gradeInputBuffer
-            if parseStr.isEmpty {
-                score.points = nil
-            } else if let value = Double(parseStr) {
-                score.points = min(max(0, value), item.maxPoints)
-            }
+            setScore(score, to: Self.value(of: gradeInputBuffer).map { min(max(0, $0), item.maxPoints) },
+                     actionName: "Change Score")
             return true
         }
 
-        func savePDFIfNeeded() {
-            savePDF()
+        /// "7.5" → 7.5, "7." → 7, "" → nil
+        private static func value(of buffer: String) -> Double? {
+            let text = buffer.hasSuffix(".") ? String(buffer.dropLast()) : buffer
+            return text.isEmpty ? nil : Double(text)
         }
 
-        private func savePDF() {
-            guard let url = currentURL, let doc = pdfView?.document else { return }
-            // Temporarily restore the selected annotation's real color before serializing
-            // so the blue selection tint is never baked into the saved PDF
-            // Only the blue pointer-selection tint must be stripped before serializing; a
-            // handle-selected comment keeps its real color (selectionTinted == false).
+        /// Changes a score from the keyboard, undoably (Cmd+Z restores the previous value).
+        private func setScore(_ score: Score, to value: Double?, actionName: String) {
+            let old = score.points
+            guard old != value else { return }
+            score.points = value
+            pdfView?.undoManager?.registerUndo(withTarget: self) { coord in
+                coord.setScore(score, to: old, actionName: actionName)
+            }
+            pdfView?.undoManager?.setActionName(actionName)
+        }
+
+        // MARK: - Saving
+
+        func savePDF() {
+            guard let url = documentURL, let doc = pdfView?.document else { return }
+            // Only the blue pointer-selection tint must be stripped before serializing, so it is
+            // never baked into the file; a handle-selected comment keeps its real color
+            // (selectionTinted == false).
             let tinted = pdfView?.selectionTinted ?? false
             let sel = pdfView?.selectedAnnotation
             let orig = pdfView?.selectedOriginalColor
@@ -745,9 +630,28 @@ struct PDFViewerView: NSViewRepresentable {
             editing?.shouldDisplay = true
             let data = doc.dataRepresentation()
             editing?.shouldDisplay = false
-            if tinted, let sel { sel.color = NSColor.systemBlue.withAlphaComponent(0.25) }
-            if let data { try? data.write(to: url, options: .atomic) }
+            if tinted, let sel { sel.color = GraderPalette.selectionTint }
+            do {
+                guard let data else { throw CocoaError(.fileWriteUnknown) }
+                try data.write(to: url, options: .atomic)
+                reportedSaveFailures.remove(url)
+            } catch {
+                reportSaveFailure(url, error)
+            }
             pdfView?.scheduleSharpen()
+        }
+
+        private func reportSaveFailure(_ url: URL, _ error: Error) {
+            AnnotatingPDFView.log.error("Saving \(url.lastPathComponent, privacy: .public) failed: \(error.localizedDescription, privacy: .public)")
+            guard !reportedSaveFailures.contains(url) else { return }
+            reportedSaveFailures.insert(url)
+            DispatchQueue.main.async {
+                let alert = NSAlert()
+                alert.messageText = "Couldn't save \(url.lastPathComponent)"
+                alert.informativeText = "Annotation changes to this PDF are not being saved. \(error.localizedDescription)"
+                alert.alertStyle = .warning
+                alert.runModal()
+            }
         }
     }
 }
@@ -759,7 +663,6 @@ protocol AnnotationDelegate: AnyObject {
     func pdfView(_ view: AnnotatingPDFView, didClickAt point: CGPoint, on page: PDFPage, tool: AnnotationTool)
     func pdfViewDidModify(_ view: AnnotatingPDFView)
     func pdfViewDidRequestTool(_ tool: AnnotationTool)
-    func pdfViewApplyHighlight(_ view: AnnotatingPDFView)
     func pdfViewDidDrawHighlight(bounds: CGRect, on page: PDFPage)
     func pdfViewDidDrawInk(points: [CGPoint], on page: PDFPage)
     func pdfViewHandleGradeClick(at point: CGPoint, on page: PDFPage)
@@ -827,7 +730,7 @@ private final class CommentSelectionView: NSView {
     var boxRect: CGRect = .zero { didSet { needsDisplay = true } }
 
     static let handleSize: CGFloat = 9
-    static let strokeColor = NSColor(red: 0.55, green: 0.15, blue: 0.75, alpha: 0.9)  // violet
+    static let strokeColor = GraderPalette.handles
 
     override var isFlipped: Bool { false }
     override func hitTest(_ point: NSPoint) -> NSView? { nil }  // parent owns hit-testing
@@ -893,63 +796,10 @@ private final class InlineTextView: NSTextView {
 
 // MARK: - Custom PDFView
 
-/// Text size and FreeText box sizing shared by comments, grade stamps, and the grade summary.
-enum AnnotationStyle {
-    static let fontSizeKey = "annotationFontSize"
-    static let defaultFontSize: CGFloat = 10
-
-    /// Settings → Annotations → Font size (points)
-    static var fontSize: CGFloat {
-        let v = UserDefaults.standard.double(forKey: fontSizeKey)
-        return v > 0 ? min(max(CGFloat(v), 6), 24) : defaultFontSize
-    }
-
-    static var font: NSFont { NSFont(name: "Helvetica", size: fontSize) ?? .systemFont(ofSize: fontSize) }
-
-    /// Height of a FreeText box that fits `text` wrapped to `width`. Matches PDFKit's own
-    /// layout: 2pt inset and baselines `pointSize + 1` apart (AppKit's measured line height is
-    /// taller, which left blank space at the bottom of long boxes).
-    static func boxHeight(for text: String, width: CGFloat, font: NSFont) -> CGFloat {
-        let measured = (text as NSString).boundingRect(
-            with: CGSize(width: max(width - 6, 10), height: 100_000),
-            options: [.usesLineFragmentOrigin, .usesFontLeading],
-            attributes: [.font: font]
-        )
-        let lines = max(1, (measured.height / NSLayoutManager().defaultLineHeight(for: font)).rounded())
-        return ceil(lines * (font.pointSize + 1) + 6)
-    }
-
-    /// Grade stamp ("P1D" over "5 / 10"): 60×36 at 10pt, scaled with the font
-    static func gradeStampSize(rotated: Bool) -> CGSize {
-        let w = 6 * fontSize, h = 3.6 * fontSize
-        return rotated ? CGSize(width: h, height: w) : CGSize(width: w, height: h)
-    }
-
-    /// Minimum comment height (30pt at 10pt)
-    static var minCommentHeight: CGFloat { 3 * fontSize }
-}
-
-extension PDFPage {
-    /// Shifts `rect` so it lies inside the page's visible (crop) box; a rect larger than the
-    /// page is pinned to the left/bottom edge. Keeps comments and their handles on the page.
-    func clampToPage(_ rect: CGRect) -> CGRect {
-        let box = bounds(for: .cropBox)
-        var r = rect.standardized
-        r.origin.x = r.width  >= box.width  ? box.minX : min(max(r.minX, box.minX), box.maxX - r.width)
-        r.origin.y = r.height >= box.height ? box.minY : min(max(r.minY, box.minY), box.maxY - r.height)
-        return r
-    }
-
-    func clampPointToPage(_ p: CGPoint) -> CGPoint {
-        let box = bounds(for: .cropBox)
-        return CGPoint(x: min(max(p.x, box.minX), box.maxX), y: min(max(p.y, box.minY), box.maxY))
-    }
-}
-
 final class AnnotatingPDFView: PDFView {
     // os.Logger rather than NSLog so this stays readable in Release builds: NSLog only
     // reaches stderr, which is /dev/null for a normally launched app.
-    private static let log = Logger(subsystem: "org.powrbox.grader", category: "pdfview")
+    static let log = Logger(subsystem: "org.powrbox.grader", category: "pdfview")
 
     var currentTool: AnnotationTool = .pointer
     weak var annotationDelegate: AnnotationDelegate?
@@ -1015,21 +865,21 @@ final class AnnotatingPDFView: PDFView {
         annotationDelegate?.pdfViewDidModify(self)
     }
 
-    func showInlineComment(at pagePoint: CGPoint, on page: PDFPage, initialText: String = "", size: CGSize = CGSize(width: 200, height: 90), onCommit: @escaping (String) -> Void, onCancel: (() -> Void)? = nil) {
+    func showInlineComment(at pagePoint: CGPoint, on page: PDFPage, initialText: String = "", size: CGSize = CGSize(width: AnnotationStyle.commentWidth, height: 90), onCommit: @escaping (String) -> Void, onCancel: (() -> Void)? = nil) {
         inlineEditorContainer?.removeFromSuperview()
         inlineEditorContainer = nil
         inlineEditorPagePoint = pagePoint
         inlineEditorPage = page
 
         let viewPt = convert(pagePoint, from: page)
-        let w = max(size.width, 200), h = max(size.height, 90)
+        let w = max(size.width, AnnotationStyle.commentWidth), h = max(size.height, 90)
 
         let container = NSView(frame: NSRect(x: viewPt.x, y: viewPt.y - h / 2, width: w, height: h))
         container.wantsLayer = true
-        container.layer?.backgroundColor = NSColor(red: 0.95, green: 0.92, blue: 1.0, alpha: 0.85).cgColor
+        container.layer?.backgroundColor = GraderPalette.editorFill.cgColor
         container.layer?.cornerRadius = 4
         container.layer?.borderWidth = 0.75
-        container.layer?.borderColor = NSColor(red: 0.45, green: 0, blue: 0.6, alpha: 0.5).cgColor
+        container.layer?.borderColor = GraderPalette.editorBorder.cgColor
         container.layer?.shadowOpacity = 0.18
         container.layer?.shadowRadius  = 6
         container.layer?.shadowOffset  = .zero
@@ -1050,10 +900,10 @@ final class AnnotatingPDFView: PDFView {
         tv.autoresizingMask = [.width]
         tv.textContainer?.widthTracksTextView = true
         tv.font = NSFont.systemFont(ofSize: 16)
-        tv.textColor = NSColor(red: 0.45, green: 0, blue: 0.6, alpha: 1)
+        tv.textColor = GraderPalette.commentText
         tv.backgroundColor = .clear
         tv.drawsBackground = false
-        tv.insertionPointColor = NSColor(red: 0.45, green: 0, blue: 0.6, alpha: 1)
+        tv.insertionPointColor = GraderPalette.commentText
         tv.string = initialText
 
         scrollView.documentView = tv
@@ -1110,9 +960,7 @@ final class AnnotatingPDFView: PDFView {
         showInlineComment(at: pagePoint, on: page, initialText: annotation.contents ?? "", size: originalBounds.size,
         onCommit: { [weak self] text in
             guard let self else { return }
-            let height = max(AnnotationStyle.minCommentHeight,
-                             AnnotationStyle.boxHeight(for: text, width: originalBounds.width,
-                                                       font: AnnotationStyle.font))
+            let height = AnnotationStyle.commentHeight(for: text, width: originalBounds.width)
             annotation.contents = text
             annotation.bounds = page.clampToPage(CGRect(x: originalBounds.minX, y: originalBounds.midY - height / 2,
                                                         width: originalBounds.width, height: height))
@@ -1135,12 +983,9 @@ final class AnnotatingPDFView: PDFView {
 
         switch currentTool {
         case .pointer:
-            let hit = loc.flatMap { loc in
-                loc.page.annotations.last(where: { $0.bounds.standardized.insetBy(dx: -2, dy: -2).contains(loc.point) })
-            }
+            let hit = loc.flatMap { annotation(at: $0.point, on: $0.page, slop: 2) }
             // Double-click on a user text annotation → edit it
-            if event.clickCount == 2, let ann = hit, let hitLoc = loc,
-               ann.userName?.hasPrefix("grader.") != true, ann.font != nil {
+            if event.clickCount == 2, let ann = hit, let hitLoc = loc, ann.kind == .comment {
                 selectAnnotation(nil)
                 editTextAnnotation(ann, on: hitLoc.page)
                 return
@@ -1156,7 +1001,7 @@ final class AnnotatingPDFView: PDFView {
             }
 
         case .delete:
-            if let loc, let hit = loc.page.annotations.last(where: { $0.bounds.standardized.insetBy(dx: -4, dy: -4).contains(loc.point) }) {
+            if let loc, let hit = annotation(at: loc.point, on: loc.page, slop: 4) {
                 selectAnnotation(nil)
                 annotationDelegate?.removeAnnotationWithUndo(hit)
             }
@@ -1190,7 +1035,7 @@ final class AnnotatingPDFView: PDFView {
             }
 
             // 2. An existing comment under the click
-            if let hit = loc.page.annotations.last(where: { isEditableComment($0) && $0.bounds.contains(loc.point) }) {
+            if let hit = annotation(at: loc.point, on: loc.page, where: { $0.kind == .comment }) {
                 if event.clickCount == 2 {
                     selectAnnotation(nil)
                     editTextAnnotation(hit, on: loc.page)  // double-click → edit
@@ -1219,21 +1064,24 @@ final class AnnotatingPDFView: PDFView {
         }
     }
 
-    // Right-click → Delete works regardless of current tool
-    // Summary transparency state is encoded in the userName (a PDF /T string that persists,
-    // unlike the background-color alpha which the PDF /C entry cannot store).
-    static let summaryTag = "grader.summary"
-    static let summaryTranslucentTag = "grader.summary.translucent"
+    /// The topmost annotation under `point`, optionally with `slop` points of grace around
+    /// each box and limited to those matching `filter`.
+    private func annotation(at point: CGPoint, on page: PDFPage, slop: CGFloat = 0,
+                            where filter: (PDFAnnotation) -> Bool = { _ in true }) -> PDFAnnotation? {
+        page.annotations.last { filter($0) && $0.bounds.standardized.insetBy(dx: -slop, dy: -slop).contains(point) }
+    }
 
+    // Right-click → Delete works regardless of current tool.
+    // Summary transparency is stored in the userName (AnnotationKind.translucentSummary): the
+    // PDF /T string persists, unlike the background-color alpha, which /C cannot store.
     override func menu(for event: NSEvent) -> NSMenu? {
-        if let loc = pageLocation(for: event),
-           let annotation = loc.page.annotations.last(where: { $0.bounds.contains(loc.point) }) {
+        if let loc = pageLocation(for: event), let annotation = annotation(at: loc.point, on: loc.page) {
             selectAnnotation(annotation)
             let menu = NSMenu()
 
             // Summaries get a transparency toggle
-            if let name = annotation.userName, name.hasPrefix(Self.summaryTag) {
-                let isTranslucent = (name == Self.summaryTranslucentTag)
+            if annotation.kind.isSummary {
+                let isTranslucent = annotation.kind == .translucentSummary
                 let toggle = NSMenuItem(title: isTranslucent ? "Make Summary Opaque" : "Make Summary Transparent",
                                         action: #selector(toggleSummaryTransparency), keyEquivalent: "")
                 toggle.target = self
@@ -1251,16 +1099,15 @@ final class AnnotatingPDFView: PDFView {
     }
 
     @objc private func toggleSummaryTransparency() {
-        guard let annotation = selectedAnnotation,
-              let name = annotation.userName, name.hasPrefix(Self.summaryTag) else { return }
-        setSummaryTransparency(annotation, translucent: name != Self.summaryTranslucentTag)
+        guard let annotation = selectedAnnotation, annotation.kind.isSummary else { return }
+        setSummaryTransparency(annotation, translucent: annotation.kind != .translucentSummary)
     }
 
     /// Applies a transparency state to a summary annotation, registers the inverse toggle for
     /// undo/redo, and persists. State is stored in the userName so it survives save/reload.
     private func setSummaryTransparency(_ annotation: PDFAnnotation, translucent: Bool) {
-        let yellow = NSColor(red: 1.0, green: 251/255, blue: 179/255, alpha: translucent ? 0.5 : 1.0)
-        annotation.userName = translucent ? Self.summaryTranslucentTag : Self.summaryTag
+        let yellow = GraderPalette.gradeFill(alpha: translucent ? 0.5 : 1.0)
+        annotation.userName = translucent ? AnnotationKind.translucentSummaryTag : AnnotationKind.summaryTag
         if selectedAnnotation === annotation {
             // Keep the restore-color in sync and drop the blue selection tint to reveal the change.
             selectedOriginalColor = yellow
@@ -1305,18 +1152,13 @@ final class AnnotatingPDFView: PDFView {
             hideCommentHandles()
             if let annotation {
                 // Blue tint to signal selection; semi-transparent so content stays readable
-                annotation.color = NSColor.systemBlue.withAlphaComponent(0.25)
+                annotation.color = GraderPalette.selectionTint
                 selectionTinted = true
             }
         }
     }
 
     // MARK: - Comment selection handles
-
-    private func isEditableComment(_ ann: PDFAnnotation) -> Bool {
-        guard let t = ann.type, t.hasSuffix("FreeText") else { return false }
-        return ann.userName?.hasPrefix("grader.") != true && ann.font != nil
-    }
 
     private func showCommentHandles() {
         if commentHandles == nil {
@@ -1354,9 +1196,7 @@ final class AnnotatingPDFView: PDFView {
         undoManager?.registerUndo(withTarget: self) { view in
             let current = ann.bounds
             if let page = ann.page {
-                page.removeAnnotation(ann)
-                ann.bounds = old
-                page.addAnnotation(ann)
+                page.setBounds(old, of: ann)
             } else {
                 ann.bounds = old
             }
@@ -1373,7 +1213,7 @@ final class AnnotatingPDFView: PDFView {
         endInkOverlay()
         let ov = InkOverlayView(frame: bounds)
         ov.autoresizingMask = [.width, .height]
-        ov.strokeColor = PDFViewerView.Coordinator.inkColor
+        ov.strokeColor = GraderPalette.ink
         ov.lineWidth = PDFViewerView.Coordinator.inkLineWidth * scaleFactor
         addSubview(ov)
         inkOverlay = ov
@@ -1397,7 +1237,8 @@ final class AnnotatingPDFView: PDFView {
             let viewPoint = convert(event.locationInWindow, from: nil)
             var p = page.clampPointToPage(convert(viewPoint, to: page))
             let a = resizeAnchorPagePoint
-            let minW: CGFloat = 40, minH: CGFloat = 16  // ~1.2em at the 10pt comment font
+            let minSize = AnnotationStyle.minCommentSize
+            let minW = minSize.width, minH = minSize.height
             if abs(p.x - a.x) < minW { p.x = a.x + (p.x >= a.x ? minW : -minW) }
             if abs(p.y - a.y) < minH { p.y = a.y + (p.y >= a.y ? minH : -minH) }
             ann.bounds = page.clampToPage(CGRect(x: min(a.x, p.x), y: min(a.y, p.y),
@@ -1429,9 +1270,9 @@ final class AnnotatingPDFView: PDFView {
             } else {
                 let rb = NSView(frame: rect)
                 rb.wantsLayer = true
-                rb.layer?.backgroundColor = NSColor(calibratedRed: 1, green: 0.85, blue: 0, alpha: 0.35).cgColor
+                rb.layer?.backgroundColor = GraderPalette.highlightDragFill.cgColor
                 rb.layer?.borderWidth = 1
-                rb.layer?.borderColor = NSColor(calibratedRed: 1, green: 0.75, blue: 0, alpha: 0.8).cgColor
+                rb.layer?.borderColor = GraderPalette.highlightDragEdge.cgColor
                 addSubview(rb)
                 highlightRubberBand = rb
             }
@@ -1493,9 +1334,7 @@ final class AnnotatingPDFView: PDFView {
         if let ann = resizingAnnotation, let page = ann.page {
             let finalBounds = ann.bounds
             let oldBounds = resizeOriginalBounds
-            page.removeAnnotation(ann)
-            ann.bounds = finalBounds
-            page.addAnnotation(ann)
+            page.setBounds(finalBounds, of: ann)
             resizingAnnotation = nil
             if oldBounds != finalBounds {
                 registerBoundsUndo(ann, old: oldBounds, name: "Resize Comment")
@@ -1509,25 +1348,21 @@ final class AnnotatingPDFView: PDFView {
             let finalBounds = ann.bounds
             let wasComment = (ann === commentSelection)
             let origin = dragOriginalOrigin
-            // Commit the move: remove+re-add forces PDFKit to clear the old rendered
-            // position and draw at the new one. Without this, file-loaded annotations
-            // leave a ghost at their original position after a drag.
-            page.removeAnnotation(ann)
-            ann.bounds = finalBounds
-            page.addAnnotation(ann)
             draggingAnnotation = nil
             dragStartPagePoint = nil
             dragOriginalOrigin = nil
-            if wasComment {
-                if let origin, origin != finalBounds.origin {
-                    registerBoundsUndo(ann, old: CGRect(origin: origin, size: finalBounds.size),
-                                       name: "Move Comment")
-                }
-                selectAnnotation(ann, handles: true)  // keep selection + handles
-            } else {
-                selectAnnotation(nil)
+            let moved = origin.map { $0 != finalBounds.origin } ?? false
+            if moved, let origin {
+                // Commit the move: remove+re-add forces PDFKit to clear the old rendered
+                // position and draw at the new one (file-loaded annotations otherwise leave a ghost)
+                page.setBounds(finalBounds, of: ann)
+                registerBoundsUndo(ann, old: CGRect(origin: origin, size: finalBounds.size),
+                                   name: wasComment ? "Move Comment" : "Move Annotation")
             }
-            annotationDelegate?.pdfViewDidModify(self)
+            // Keep the selection, so "click, then ⌫" deletes the annotation (rather than
+            // falling through to the targeted score)
+            selectAnnotation(ann, handles: wasComment)
+            if moved { annotationDelegate?.pdfViewDidModify(self) }
         } else {
             super.mouseUp(with: event)
         }
@@ -1569,18 +1404,10 @@ final class AnnotatingPDFView: PDFView {
         // Keys are user-configurable via Settings; resolve the bound action dynamically.
         if (mods.isEmpty || mods == .shift), let ch,
            let action = ShortcutSettings.shared.action(forKey: ch) {
-            switch action {
-            case .pointer:   annotationDelegate?.pdfViewDidRequestTool(.pointer)
-            case .comment:   annotationDelegate?.pdfViewDidRequestTool(.text)
-            case .highlight: annotationDelegate?.pdfViewDidRequestTool(.highlight)
-            case .handwriting: annotationDelegate?.pdfViewDidRequestTool(.ink)
-            case .delete:    annotationDelegate?.pdfViewDidRequestTool(.delete)
-            case .grade:     annotationDelegate?.pdfViewDidRequestTool(.grade)
-            case .rotate:    rotateCurrentPage()
-            case .correct:   annotationDelegate?.pdfViewDidRequestTool(.stamp(.correct))
-            case .incorrect: annotationDelegate?.pdfViewDidRequestTool(.stamp(.incorrect))
-            case .partial:   annotationDelegate?.pdfViewDidRequestTool(.stamp(.partial))
-            case .question:  annotationDelegate?.pdfViewDidRequestTool(.stamp(.question))
+            if let tool = action.tool {
+                annotationDelegate?.pdfViewDidRequestTool(tool)
+            } else if action == .rotate {
+                rotateCurrentPage()
             }
             return
         }

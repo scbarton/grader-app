@@ -10,9 +10,11 @@ struct ImporterView: View {
     var initialURLs: [URL] = []
 
     @Environment(\.modelContext) private var context
+    @Query private var allAssignments: [Assignment]
 
     @State private var pendingFiles: [PendingFile] = []
     @State private var errorMessage: String?
+    @State private var noticeMessage: String?
     @State private var isScaling = false
 
     var body: some View {
@@ -49,9 +51,15 @@ struct ImporterView: View {
                 }
                 .frame(minHeight: 200)
 
-                if let err = errorMessage {
-                    Text(err).foregroundStyle(.red).font(.caption).padding(.horizontal)
-                }
+            }
+
+            if let notice = noticeMessage {
+                Text(notice).foregroundStyle(.secondary).font(.caption)
+                    .frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal)
+            }
+            if let err = errorMessage {
+                Text(err).foregroundStyle(.red).font(.caption)
+                    .frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal)
             }
 
             Divider()
@@ -98,26 +106,23 @@ struct ImporterView: View {
     }
 
     private func handleDrop(_ providers: [NSItemProvider]) -> Bool {
-        var urls: [URL] = []
-        let group = DispatchGroup()
-        for provider in providers {
-            group.enter()
-            provider.loadItem(forTypeIdentifier: "public.file-url", options: nil) { item, _ in
-                defer { group.leave() }
-                guard let data = item as? Data,
-                      let url = URL(dataRepresentation: data, relativeTo: nil),
-                      url.pathExtension.lowercased() == "pdf" else { return }
-                urls.append(url)
-            }
-        }
-        group.notify(queue: .main) { addURLs(urls) }
+        PDFDrop.loadPDFURLs(from: providers) { addURLs($0) }
         return true
     }
 
+    /// Queues files for import. A file already queued is ignored; a file whose name matches an
+    /// already-imported student's file is skipped (so re-importing a folder adds only new
+    /// submissions) and listed, so nothing is dropped silently.
     private func addURLs(_ urls: [URL]) {
-        let existing = Set(assignment.students.map(\.fileName))
+        let existing = Set(assignment.students.map { $0.fileName.lowercased() })
+        var skipped: [String] = []
         for url in urls {
-            guard !existing.contains(url.lastPathComponent) else { continue }
+            let path = url.standardizedFileURL.path
+            guard !pendingFiles.contains(where: { $0.url.standardizedFileURL.path == path }) else { continue }
+            guard !existing.contains(url.lastPathComponent.lowercased()) else {
+                skipped.append(url.lastPathComponent)
+                continue
+            }
             let guessedName = nameFromFilename(url.deletingPathExtension().lastPathComponent)
             let matched = bestRosterMatch(for: guessedName)
             pendingFiles.append(PendingFile(
@@ -127,61 +132,68 @@ struct ImporterView: View {
                 rosterEntry: matched
             ))
         }
+        noticeMessage = skipped.isEmpty ? nil
+            : "Skipped \(skipped.count) already imported: \(skipped.sorted().joined(separator: ", "))"
     }
 
     // MARK: - Import
 
     private func performImport() {
-        let assignmentName = assignment.name
-            .replacingOccurrences(of: "/", with: "-")
-            .replacingOccurrences(of: ":", with: "-")
-        let pdfDir = bundleURL.appendingPathComponent("PDFs/\(assignmentName)")
+        let folder = assignment.resolvePDFFolder(among: allAssignments)
+        let pdfDir = bundleURL.appendingPathComponent("PDFs/\(folder)")
         isScaling = true
+        errorMessage = nil
         let files = pendingFiles
-        let rubricIDs = assignment.rubricItems.map(\.id)
 
         DispatchQueue.global(qos: .userInitiated).async {
             try? FileManager.default.createDirectory(at: pdfDir, withIntermediateDirectories: true)
 
-            var results: [(name: String, email: String, fileName: String, relativePath: String)] = []
+            var results: [(file: PendingFile, relativePath: String)] = []
+            var failed: [String] = []
+            var reserved = Set<String>()
 
             for file in files {
-                let dest = pdfDir.appendingPathComponent(file.url.lastPathComponent)
-                // Copy source PDF into the bundle
+                // Never replace a file already in the course: two students' "HW3.pdf" (or a
+                // look-alike in another assignment) each get their own copy.
+                let dest = PDFDrop.uniqueDestination(for: file.url.lastPathComponent, in: pdfDir, reserved: &reserved)
                 do {
-                    if FileManager.default.fileExists(atPath: dest.path) {
-                        try FileManager.default.removeItem(at: dest)
-                    }
                     try FileManager.default.copyItem(at: file.url, to: dest)
                 } catch {
+                    failed.append(file.url.lastPathComponent)
                     continue
                 }
-                // Rasterize iPad handwriting-ink pages FIRST — this bakes annotation-based
-                // ink into a flat image (via PDFKit) before the CoreGraphics rotation/scale
-                // passes below, which render content streams only and would drop annotations.
-                // It also stops PDFKit baking grading annotations on save. No-op for
-                // scanned/typed PDFs.
-                PDFScaler.rasterizeInkIfNeeded(url: dest)
-                // Fix scanner rotation flags, then scale to letter size
-                PDFScaler.fixRotationIfNeeded(url: dest)
-                PDFScaler.scaleToLetterIfNeeded(url: dest)
+                // Flatten handwriting and typed answers, bake in rotation, scale to letter
+                PDFScaler.prepareImportedPDF(at: dest)
 
-                let relative = "PDFs/\(assignmentName)/\(file.url.lastPathComponent)"
-                results.append((file.name, file.email, file.url.lastPathComponent, relative))
+                results.append((file, "PDFs/\(folder)/\(dest.lastPathComponent)"))
             }
 
+            let copied = results, copyFailures = failed
             DispatchQueue.main.async {
-                for result in results {
-                    let student = Student(name: result.name, email: result.email, fileName: result.fileName)
-                    student.pdfRelativePath = result.relativePath
+                for (file, relativePath) in copied {
+                    let student = Student(name: file.name, email: file.email, fileName: file.url.lastPathComponent)
+                    student.pdfRelativePath = relativePath
                     context.insert(student)  // insert before appending scores so cascade tracks them
-                    for id in rubricIDs {
-                        student.scores.append(Score(rubricItemID: id))
+                    if let entry = file.rosterEntry {
+                        student.rosterEntry = entry
+                        student.orgDefinedId = entry.orgDefinedId
+                        student.username = entry.username
+                    }
+                    for item in assignment.rubricItems {
+                        student.ensureScore(for: item)
                     }
                     assignment.students.append(student)
                 }
+                try? context.save()
                 isScaling = false
-                isPresented = false
+                if copyFailures.isEmpty {
+                    isPresented = false
+                } else {
+                    // Keep the sheet open on the files that didn't copy, and say so
+                    let imported = Set(copied.map { $0.file.id })
+                    pendingFiles.removeAll { imported.contains($0.id) }
+                    errorMessage = "Could not copy \(copyFailures.count) file\(copyFailures.count == 1 ? "" : "s"): \(copyFailures.joined(separator: ", "))"
+                }
             }
         }
     }
@@ -195,17 +207,21 @@ struct ImporterView: View {
            .capitalized
     }
 
+    /// The roster entry whose name best matches a name guessed from a file name. Requires two
+    /// matching name parts (or the only part, for one-word names) and a single best match, so
+    /// "john_smith.pdf" never auto-fills "John Doe" and ties are left for the grader to pick.
     private func bestRosterMatch(for name: String) -> RosterEntry? {
-        guard !roster.isEmpty else { return nil }
-        let tokens = name.lowercased().components(separatedBy: .whitespaces).filter { !$0.isEmpty }
-        var best: (RosterEntry, Int)?
-        for entry in roster {
-            let entryTokens = "\(entry.firstName) \(entry.lastName)".lowercased()
-                .components(separatedBy: .whitespaces)
-            let matches = tokens.filter { entryTokens.contains($0) }.count
-            if matches > 0, matches > (best?.1 ?? 0) { best = (entry, matches) }
+        let tokens = Set(name.lowercased().components(separatedBy: .whitespaces).filter { !$0.isEmpty })
+        guard !roster.isEmpty, !tokens.isEmpty else { return nil }
+        let needed = min(2, tokens.count)
+        let scored = roster.map { entry -> (RosterEntry, Int) in
+            let entryTokens = Set("\(entry.firstName) \(entry.lastName)".lowercased()
+                .components(separatedBy: .whitespaces).filter { !$0.isEmpty })
+            return (entry, tokens.intersection(entryTokens).count)
         }
-        return best?.0
+        guard let best = scored.map(\.1).max(), best >= needed else { return nil }
+        let top = scored.filter { $0.1 == best }
+        return top.count == 1 ? top[0].0 : nil
     }
 }
 
@@ -260,4 +276,43 @@ struct PendingFile: Identifiable {
     var name: String
     var email: String
     var rosterEntry: RosterEntry?
+}
+
+// MARK: - Dropped and copied files
+
+enum PDFDrop {
+    /// Loads the PDF file URLs from dropped items, in drop order, and calls `completion` on the
+    /// main queue. Each item loads on a background queue; results are gathered under a lock.
+    static func loadPDFURLs(from providers: [NSItemProvider], completion: @escaping ([URL]) -> Void) {
+        let group = DispatchGroup()
+        let lock = NSLock()
+        var found: [(Int, URL)] = []
+        for (index, provider) in providers.enumerated() {
+            group.enter()
+            _ = provider.loadObject(ofClass: URL.self) { url, _ in
+                defer { group.leave() }
+                guard let url, url.pathExtension.lowercased() == "pdf" else { return }
+                lock.lock(); found.append((index, url)); lock.unlock()
+            }
+        }
+        group.notify(queue: .main) {
+            completion(found.sorted { $0.0 < $1.0 }.map(\.1))
+        }
+    }
+
+    /// A URL in `dir` named `fileName`, or "name 2.pdf", "name 3.pdf"... if that name is taken on
+    /// disk or already used in this batch (`reserved`, compared case-insensitively).
+    static func uniqueDestination(for fileName: String, in dir: URL, reserved: inout Set<String>) -> URL {
+        let base = (fileName as NSString).deletingPathExtension
+        let ext = (fileName as NSString).pathExtension
+        var candidate = fileName
+        var n = 2
+        while reserved.contains(candidate.lowercased())
+                || FileManager.default.fileExists(atPath: dir.appendingPathComponent(candidate).path) {
+            candidate = ext.isEmpty ? "\(base) \(n)" : "\(base) \(n).\(ext)"
+            n += 1
+        }
+        reserved.insert(candidate.lowercased())
+        return dir.appendingPathComponent(candidate)
+    }
 }

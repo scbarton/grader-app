@@ -5,46 +5,40 @@ import PDFKit
 enum PDFScaler {
     static let letterSize = CGSize(width: 612, height: 792) // 8.5 × 11 in at 72 dpi
 
+    /// Runs the import passes in order: flatten marked-up pages (which must come first, while
+    /// their annotations still exist), bake in page rotation, then scale to letter size.
+    static func prepareImportedPDF(at url: URL) {
+        rasterizeMarkedUpPagesIfNeeded(url: url)
+        fixRotationIfNeeded(url: url)
+        scaleToLetterIfNeeded(url: url)
+    }
+
     /// Rewrites `url` in-place, scaling every page to fit letter size.
     /// Pages already within 2 pts of letter on both dimensions are left untouched.
     static func scaleToLetterIfNeeded(url: URL) {
-        guard let source = CGPDFDocument(url as CFURL) else { return }
+        guard let source = CGPDFDocument(url as CFURL), source.numberOfPages > 0 else { return }
         guard pageNeedsScaling(source) else { return }
 
-        // Write scaled PDF to the system temp directory (always writable in sandbox)
-        let tempURL = FileManager.default.temporaryDirectory
-            .appendingPathComponent("grader_\(UUID().uuidString).pdf")
+        rewrite(url, prefix: "grader_scale") { ctx in
+            let letterRect = CGRect(origin: .zero, size: letterSize)
+            for i in 1...source.numberOfPages {
+                guard let page = source.page(at: i) else { continue }
+                var box = letterRect
+                ctx.beginPage(mediaBox: &box)
 
-        var letterRect = CGRect(origin: .zero, size: letterSize)
-        guard let ctx = CGContext(tempURL as CFURL, mediaBox: &letterRect, nil) else { return }
+                let srcRect = page.getBoxRect(.mediaBox)
+                let (scale, tx, ty) = fitTransform(from: srcRect.size, into: letterSize)
 
-        for i in 1...source.numberOfPages {
-            guard let page = source.page(at: i) else { continue }
-            var box = letterRect
-            ctx.beginPage(mediaBox: &box)
-
-            let srcRect = page.getBoxRect(.mediaBox)
-            let (scale, tx, ty) = fitTransform(from: srcRect.size, into: letterSize)
-
-            ctx.saveGState()
-            ctx.translateBy(x: tx, y: ty)
-            ctx.scaleBy(x: scale, y: scale)
-            if srcRect.origin != .zero {
-                ctx.translateBy(x: -srcRect.origin.x, y: -srcRect.origin.y)
+                ctx.saveGState()
+                ctx.translateBy(x: tx, y: ty)
+                ctx.scaleBy(x: scale, y: scale)
+                if srcRect.origin != .zero {
+                    ctx.translateBy(x: -srcRect.origin.x, y: -srcRect.origin.y)
+                }
+                ctx.drawPDFPage(page)
+                ctx.restoreGState()
+                ctx.endPage()
             }
-            ctx.drawPDFPage(page)
-            ctx.restoreGState()
-            ctx.endPage()
-        }
-        ctx.closePDF()
-
-        // Replace original with scaled version.
-        // The sandbox allows writing the user-selected file itself (user-selected.read-write).
-        do {
-            try FileManager.default.removeItem(at: url)
-            try FileManager.default.moveItem(at: tempURL, to: url)
-        } catch {
-            try? FileManager.default.removeItem(at: tempURL)
         }
     }
 
@@ -52,149 +46,158 @@ enum PDFScaler {
     /// Scanners (e.g. Xerox) embed a rotation flag that Preview honors but PDFKit ignores during
     /// annotation placement, causing stamps to land in the wrong position.
     static func fixRotationIfNeeded(url: URL) {
-        guard let source = CGPDFDocument(url as CFURL) else { return }
-        guard (1...source.numberOfPages).contains(where: { source.page(at: $0).map { $0.rotationAngle != 0 } ?? false }) else { return }
-
-        let tempURL = FileManager.default.temporaryDirectory
-            .appendingPathComponent("grader_rot_\(UUID().uuidString).pdf")
-
-        // Pass nil mediaBox so we set it per-page
-        guard let ctx = CGContext(tempURL as CFURL, mediaBox: nil, nil) else { return }
-
-        for i in 1...source.numberOfPages {
-            guard let page = source.page(at: i) else { continue }
-            let rotation = page.rotationAngle  // degrees CW (CGPDFPage convention)
-            let srcBox = page.getBoxRect(.mediaBox)
-
-            // Display size after rotation
-            let swapAxes = (rotation == 90 || rotation == 270)
-            let displaySize = swapAxes
-                ? CGSize(width: srcBox.height, height: srcBox.width)
-                : srcBox.size
-            var pageRect = CGRect(origin: .zero, size: displaySize)
-
-            ctx.beginPage(mediaBox: &pageRect)
-            ctx.saveGState()
-
-            // Un-rotate: bake the rotation into the content
-            switch rotation {
-            case 90:   // CGPDFPage CW 90° = CCW 270° display
-                ctx.translateBy(x: 0, y: srcBox.width)
-                ctx.rotate(by: -CGFloat.pi / 2)
-            case 180:
-                ctx.translateBy(x: srcBox.width, y: srcBox.height)
-                ctx.rotate(by: CGFloat.pi)
-            case 270:  // CGPDFPage CW 270° = CCW 90° display
-                ctx.translateBy(x: srcBox.height, y: 0)
-                ctx.rotate(by: CGFloat.pi / 2)
-            default:
-                break
+        guard let source = CGPDFDocument(url as CFURL), source.numberOfPages > 0,
+              hasRotation(source) else { return }
+        rewrite(url, prefix: "grader_rot") { ctx in
+            for i in 1...source.numberOfPages {
+                guard let page = source.page(at: i) else { continue }
+                writePageBakingRotation(page, to: ctx)
             }
-
-            if srcBox.origin != .zero {
-                ctx.translateBy(x: -srcBox.origin.x, y: -srcBox.origin.y)
-            }
-            ctx.drawPDFPage(page)
-            ctx.restoreGState()
-            ctx.endPage()
-        }
-        ctx.closePDF()
-
-        do {
-            try FileManager.default.removeItem(at: url)
-            try FileManager.default.moveItem(at: tempURL, to: url)
-        } catch {
-            try? FileManager.default.removeItem(at: tempURL)
         }
     }
 
-    /// Rewrites `url` in-place, rasterizing any page that contains iPad handwriting to a flat
-    /// 300-DPI image. Two forms of iPad ink are handled:
-    ///   • ink baked into the content stream via a transparency-group Form XObject, and
-    ///   • ink stored as live `/Ink` (or other) annotations on top of the page.
-    ///
-    /// Both matter for two reasons. (1) PDFKit flattens ("bakes") our FreeText grading
-    /// annotations into the page content stream when it serializes a document containing a
-    /// vector-ink layer — making comments/stamps opaque, immovable and undeletable.
-    /// Rasterizing the ink dissolves that trigger (the page becomes a plain image, like a
-    /// scanned submission, which never bakes). (2) The rest of the import pipeline
-    /// (`scaleToLetterIfNeeded`, `fixRotationIfNeeded`) redraws pages through CoreGraphics'
-    /// `drawPDFPage`, which renders content streams only and silently drops annotations — so
-    /// annotation-based handwriting would vanish on import. Rendering here through PDFKit
-    /// (which *is* annotation-aware) bakes that ink into the image before those passes run.
-    ///
-    /// This pass must run FIRST in the pipeline (before scale/rotation) so annotation ink is
-    /// captured while it still exists. Scanned and typed PDFs carry no ink layer and are left
-    /// completely untouched.
     static let rasterDPI: CGFloat = 300
 
-    static func rasterizeInkIfNeeded(url: URL) {
-        guard let source = CGPDFDocument(url as CFURL),
+    /// Rewrites `url` in-place, rasterizing marked-up pages to flat `rasterDPI` images:
+    ///   • pages with iPad handwriting, baked into the content stream as a transparency-group
+    ///     Form XObject or stored as live `/Ink` annotations, and
+    ///   • when the file will be redrawn at all (handwriting anywhere, a page to resize or a
+    ///     rotation flag), any page carrying other annotations or form fields: typed answers in
+    ///     Preview text boxes, highlights, AcroForm values.
+    ///
+    /// Why: (1) PDFKit flattens ("bakes") our FreeText grading annotations into the page content
+    /// stream when it serializes a document containing a vector-ink layer, making comments and
+    /// stamps opaque, immovable and undeletable. A rasterized page is a plain image, like a scan,
+    /// and never bakes. (2) Every redraw pass here, this one included, goes through CoreGraphics'
+    /// `drawPDFPage`, which renders content streams only and silently drops annotations, so a
+    /// student's typed answers or handwriting would vanish. Rendering through PDFKit, which draws
+    /// annotations, keeps them. Page rotation is baked in here too, since a rewritten page loses
+    /// its rotation flag. Pages without markup that need no redraw are left untouched.
+    static func rasterizeMarkedUpPagesIfNeeded(url: URL) {
+        guard let source = CGPDFDocument(url as CFURL), source.numberOfPages > 0,
               let pdfDoc = PDFDocument(url: url) else { return }
-        let pagesToRasterize = (1...source.numberOfPages).filter { i in
-            let hasInkAnnotation = pdfDoc.page(at: i - 1).map(pageHasInkAnnotation) ?? false
-            let hasVectorInk = source.page(at: i).map(pageHasTransparencyGroupForm) ?? false
-            return hasInkAnnotation || hasVectorInk
-        }
-        guard !pagesToRasterize.isEmpty else { return }
+        let pages = Array(1...source.numberOfPages)
+        let inkPages = Set(pages.filter { i in
+            (pdfDoc.page(at: i - 1).map(pageHasInkAnnotation) ?? false)
+                || (source.page(at: i).map(pageHasTransparencyGroupForm) ?? false)
+        })
+        let willRedraw = !inkPages.isEmpty || pageNeedsScaling(source) || hasRotation(source)
+        let annotatedPages = willRedraw
+            ? Set(pages.filter { pdfDoc.page(at: $0 - 1).map(pageHasContentAnnotations) ?? false })
+            : []
+        let toRaster = inkPages.union(annotatedPages)
+        guard !toRaster.isEmpty else { return }
 
-        let tempURL = FileManager.default.temporaryDirectory
-            .appendingPathComponent("grader_raster_\(UUID().uuidString).pdf")
-        guard let ctx = CGContext(tempURL as CFURL, mediaBox: nil, nil) else { return }
-
-        let toRaster = Set(pagesToRasterize)
-        for i in 1...source.numberOfPages {
-            guard let page = source.page(at: i) else { continue }
-            var box = page.getBoxRect(.mediaBox)
-            ctx.beginPage(mediaBox: &box)
-            if toRaster.contains(i), let pdfPage = pdfDoc.page(at: i - 1) {
-                drawPageRasterized(pdfPage, cgPage: page, into: ctx, box: box, dpi: rasterDPI)
-            } else {
-                ctx.drawPDFPage(page)
+        rewrite(url, prefix: "grader_raster") { ctx in
+            for i in pages {
+                guard let page = source.page(at: i) else { continue }
+                if toRaster.contains(i), let pdfPage = pdfDoc.page(at: i - 1) {
+                    var box = CGRect(origin: .zero, size: displaySize(of: page))
+                    ctx.beginPage(mediaBox: &box)
+                    drawPageRasterized(pdfPage, cgPage: page, into: ctx, size: box.size, dpi: rasterDPI)
+                    ctx.endPage()
+                } else {
+                    writePageBakingRotation(page, to: ctx)
+                }
             }
-            ctx.endPage()
-        }
-        ctx.closePDF()
-
-        do {
-            try FileManager.default.removeItem(at: url)
-            try FileManager.default.moveItem(at: tempURL, to: url)
-        } catch {
-            try? FileManager.default.removeItem(at: tempURL)
         }
     }
 
-    /// Renders `pdfPage` (content + annotations) to an offscreen bitmap at `dpi` and draws it
-    /// into `ctx` filling `box`. Uses PDFKit's `draw(with:to:)` — unlike CoreGraphics'
-    /// `drawPDFPage`, it renders annotations (e.g. `/Ink` handwriting), baking them into the
-    /// flat image. Falls back to a CoreGraphics vector copy of `cgPage` if the bitmap can't be
-    /// created.
-    private static func drawPageRasterized(_ pdfPage: PDFPage, cgPage: CGPDFPage, into ctx: CGContext, box: CGRect, dpi: CGFloat) {
+    /// Renders `pdfPage` (content + annotations, rotated as displayed) to an offscreen bitmap at
+    /// `dpi` and draws it into `ctx` filling a page of `size`. Uses PDFKit's `draw(with:to:)`,
+    /// which, unlike CoreGraphics' `drawPDFPage`, renders annotations. Falls back to a vector
+    /// copy of `cgPage` if the bitmap can't be created.
+    private static func drawPageRasterized(_ pdfPage: PDFPage, cgPage: CGPDFPage, into ctx: CGContext, size: CGSize, dpi: CGFloat) {
         let scale = dpi / 72.0
-        let pxW = Int((box.width * scale).rounded()), pxH = Int((box.height * scale).rounded())
+        let pxW = Int((size.width * scale).rounded()), pxH = Int((size.height * scale).rounded())
         let cs = CGColorSpaceCreateDeviceRGB()
         guard pxW > 0, pxH > 0,
               let bmp = CGContext(data: nil, width: pxW, height: pxH, bitsPerComponent: 8,
                                   bytesPerRow: 0, space: cs,
                                   bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue) else {
-            ctx.drawPDFPage(cgPage)  // fall back to a vector copy on failure
+            drawBakingRotation(cgPage, into: ctx)  // fall back to a vector copy on failure
             return
         }
         bmp.setFillColor(CGColor(gray: 1, alpha: 1))
         bmp.fill(CGRect(x: 0, y: 0, width: pxW, height: pxH))
         bmp.saveGState()
         bmp.scaleBy(x: scale, y: scale)
-        if box.origin != .zero { bmp.translateBy(x: -box.origin.x, y: -box.origin.y) }
-        pdfPage.draw(with: .mediaBox, to: bmp)  // annotation-aware (content + ink)
+        // draw(with:to:) applies the page's rotation and media box origin itself (checked for
+        // 0/90/180/270° and offset boxes); adding transform(_:for:) would rotate twice.
+        pdfPage.draw(with: .mediaBox, to: bmp)   // annotation-aware (content + ink + form values)
         bmp.restoreGState()
-        guard let img = bmp.makeImage() else { ctx.drawPDFPage(cgPage); return }
-        ctx.draw(img, in: box)
+        guard let img = bmp.makeImage() else { drawBakingRotation(cgPage, into: ctx); return }
+        ctx.draw(img, in: CGRect(origin: .zero, size: size))
     }
 
-    /// True if the page carries handwriting stored as annotations (Ink strokes, or the
-    /// pencil/marker variants some apps emit as Highlight/Square/FreeHand overlays).
+    /// Writes `page` as a new page whose box is the page as displayed, with any rotation flag
+    /// baked into the content.
+    private static func writePageBakingRotation(_ page: CGPDFPage, to ctx: CGContext) {
+        var pageRect = CGRect(origin: .zero, size: displaySize(of: page))
+        ctx.beginPage(mediaBox: &pageRect)
+        drawBakingRotation(page, into: ctx)
+        ctx.endPage()
+    }
+
+    private static func drawBakingRotation(_ page: CGPDFPage, into ctx: CGContext) {
+        let srcBox = page.getBoxRect(.mediaBox)
+        ctx.saveGState()
+        switch page.rotationAngle {  // degrees CW (CGPDFPage convention)
+        case 90:   // CGPDFPage CW 90° = CCW 270° display
+            ctx.translateBy(x: 0, y: srcBox.width)
+            ctx.rotate(by: -CGFloat.pi / 2)
+        case 180:
+            ctx.translateBy(x: srcBox.width, y: srcBox.height)
+            ctx.rotate(by: CGFloat.pi)
+        case 270:  // CGPDFPage CW 270° = CCW 90° display
+            ctx.translateBy(x: srcBox.height, y: 0)
+            ctx.rotate(by: CGFloat.pi / 2)
+        default:
+            break
+        }
+        if srcBox.origin != .zero {
+            ctx.translateBy(x: -srcBox.origin.x, y: -srcBox.origin.y)
+        }
+        ctx.drawPDFPage(page)
+        ctx.restoreGState()
+    }
+
+    /// Media box size as displayed (width and height swapped for 90° and 270° rotations).
+    private static func displaySize(of page: CGPDFPage) -> CGSize {
+        let box = page.getBoxRect(.mediaBox)
+        let r = page.rotationAngle
+        return (r == 90 || r == 270) ? CGSize(width: box.height, height: box.width) : box.size
+    }
+
+    private static func hasRotation(_ doc: CGPDFDocument) -> Bool {
+        (1...doc.numberOfPages).contains { doc.page(at: $0).map { $0.rotationAngle != 0 } ?? false }
+    }
+
+    /// Draws a new PDF to a temporary file with `body`, then replaces `url` with it. The temp
+    /// directory is always writable in the sandbox, and the sandbox allows replacing the file.
+    private static func rewrite(_ url: URL, prefix: String, body: (CGContext) -> Void) {
+        let tempURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("\(prefix)_\(UUID().uuidString).pdf")
+        guard let ctx = CGContext(tempURL as CFURL, mediaBox: nil, nil) else { return }
+        body(ctx)
+        ctx.closePDF()
+        do {
+            try FileManager.default.removeItem(at: url)
+            try FileManager.default.moveItem(at: tempURL, to: url)
+        } catch {
+            try? FileManager.default.removeItem(at: tempURL)
+        }
+    }
+
+    /// True if the page carries handwriting stored as /Ink annotations.
     private static func pageHasInkAnnotation(_ page: PDFPage) -> Bool {
         page.annotations.contains { $0.type == "Ink" }
+    }
+
+    /// True if the page has annotations or form fields that a redraw would lose. Links and
+    /// pop-up notes are not content.
+    private static func pageHasContentAnnotations(_ page: PDFPage) -> Bool {
+        page.annotations.contains { !["Link", "Popup"].contains($0.type ?? "") }
     }
 
     /// True if any XObject in the page's resources (recursively) is a Form with a

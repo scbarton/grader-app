@@ -3,7 +3,10 @@ import SwiftUI
 struct AnnotationToolbar: ToolbarContent {
     @Binding var tool: AnnotationTool
 
-    static let highlightNotification = Notification.Name("addHighlight")
+    /// The key currently bound to `action` in Settings, for tooltips
+    private func key(_ action: ShortcutAction) -> String {
+        ShortcutSettings.shared.key(for: action).uppercased()
+    }
 
     var body: some ToolbarContent {
         ToolbarItemGroup(placement: .principal) {
@@ -11,33 +14,33 @@ struct AnnotationToolbar: ToolbarContent {
             ToolButton(label: "Select", icon: "arrow.up.left", active: tool == .pointer) {
                 tool = .pointer
             }
-            .help("Select annotation · click to highlight, then ⌫ or right-click to delete")
+            .help("Select annotation · click to select, then ⌫ or right-click to delete · shortcut: \(key(.pointer))")
 
             ToolButton(label: "Delete", icon: "trash", active: tool == .delete) {
                 tool = .delete
             }
-            .help("Delete annotation · click any annotation to remove it · shortcut: D")
+            .help("Delete annotation · click any annotation to remove it · shortcut: \(key(.delete))")
 
             ToolButton(label: "Grade", icon: "seal.fill", active: tool == .grade) {
                 tool = .grade
             }
-            .foregroundStyle(tool == .grade ? Color(nsColor: .white) : Color(red: 0, green: 0.4, blue: 0.12))
-            .help("Place grade stamp · click where problem starts, choose problem · shortcut: G")
+            .foregroundStyle(tool == .grade ? Color.white : Color(platform: GraderPalette.gradeText))
+            .help("Place grade stamp · click where the targeted problem starts · shortcut: \(key(.grade))")
 
             ToolButton(label: "Comment", icon: "text.bubble", active: tool == .text) {
                 tool = .text
             }
-            .help("Add text comment · click anywhere on the PDF · shortcut: C")
+            .help("Add text comment · click anywhere on the PDF · shortcut: \(key(.comment))")
 
             ToolButton(label: "Highlight", icon: "highlighter", active: tool == .highlight) {
                 tool = .highlight
             }
-            .help("Highlight text · select tool, drag to select text · shortcut: H")
+            .help("Highlight · drag a box over the area to highlight · shortcut: \(key(.highlight))")
 
             ToolButton(label: "Handwriting", icon: "pencil.and.scribble", active: tool == .ink) {
                 tool = .ink
             }
-            .help("Handwriting · select tool, drag to draw freehand ink · shortcut: Z")
+            .help("Handwriting · drag to draw freehand ink · shortcut: \(key(.handwriting))")
 
             Divider()
 
@@ -83,7 +86,7 @@ struct AnnotationToolbar: ToolbarContent {
                     .labelStyle(.iconOnly)
                     .frame(width: 28, height: 22)
             }
-            .help("Rotate this page 90° · shortcut: R")
+            .help("Rotate this page 90° · shortcut: \(key(.rotate))")
         }
     }
 }

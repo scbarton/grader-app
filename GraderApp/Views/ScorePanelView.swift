@@ -5,20 +5,7 @@ struct ScorePanelView: View {
     let assignment: Assignment
     @Binding var targetedRubricItem: RubricItem?
 
-    private var sortedRubric: [RubricItem] {
-        assignment.rubricItems.sorted(by: { $0.order < $1.order })
-    }
-
-    private func score(for item: RubricItem) -> Score? {
-        student.scores.first { $0.rubricItemID == item.id }
-    }
-
-    private func ensureScore(for item: RubricItem) -> Score {
-        if let existing = score(for: item) { return existing }
-        let s = Score(rubricItemID: item.id)
-        student.scores.append(s)
-        return s
-    }
+    private var sortedRubric: [RubricItem] { assignment.sortedRubricItems }
 
     var body: some View {
         VStack(spacing: 0) {
@@ -47,7 +34,7 @@ struct ScorePanelView: View {
                         ForEach(sortedRubric) { item in
                             ScoreRow(
                                 item: item,
-                                score: ensureScore(for: item),
+                                score: student.ensureScore(for: item),
                                 isTargeted: targetedRubricItem?.id == item.id,
                                 onTarget: { targetedRubricItem = item }
                             )
@@ -63,9 +50,9 @@ struct ScorePanelView: View {
                     Text("Total")
                         .font(.headline)
                     Spacer()
-                    let total = student.totalScore
+                    let total = assignment.total(for: student)
                     let max = assignment.maxPoints
-                    Text("\(total, specifier: "%.1f") / \(max, specifier: "%.0f")")
+                    Text("\(total.pointsText) / \(max.pointsText)")
                         .font(.headline.monospacedDigit())
                         .foregroundStyle(scoreColor(total: total, max: max))
                 }
@@ -105,7 +92,7 @@ struct ScoreRow: View {
     @State private var pointsText: String = ""
     @State private var editingButtons = false
     @FocusState private var isPointsFocused: Bool
-    @AppStorage("showScoreButtons") private var showScoreButtons: Bool = true
+    @AppStorage(SettingsKey.showScoreButtons) private var showScoreButtons: Bool = true
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
@@ -142,7 +129,7 @@ struct ScoreRow: View {
                         }
                         .onSubmit { commitPoints() }
                         .onExitCommand { clearScore() }  // Escape
-                    Text("/ \(item.maxPoints, specifier: "%.0f")")
+                    Text("/ \(item.maxPoints.pointsText)")
                         .foregroundStyle(.secondary)
                         .font(.subheadline)
                         .lineLimit(1)
@@ -222,9 +209,7 @@ struct ScoreRow: View {
         pointsText = ""
     }
 
-    private func formatPts(_ val: Double) -> String {
-        val.truncatingRemainder(dividingBy: 1) == 0 ? String(Int(val)) : String(format: "%.1f", val)
-    }
+    private func formatPts(_ val: Double) -> String { val.pointsText }
 }
 
 /// Popover for editing one problem's score-button values (shared by every student).
@@ -273,7 +258,5 @@ private struct QuickScoresEditor: View {
         dismiss()
     }
 
-    private func fmt(_ v: Double) -> String {
-        v.truncatingRemainder(dividingBy: 1) == 0 ? String(Int(v)) : String(format: "%g", v)
-    }
+    private func fmt(_ v: Double) -> String { v.pointsText }
 }
